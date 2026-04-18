@@ -80,6 +80,8 @@ const staticAssets: Array<{ file: string; contentType: string }> = [
 export async function registerSwaggerDocs(app: FastifyInstance, env: AppEnv): Promise<void> {
   if (env.NODE_ENV !== "development") return;
 
+  const docsServerUrl = env.DOCS_SERVER_URL?.trim() || "/";
+
   await app.register(swagger, {
     openapi: {
       openapi: "3.0.3",
@@ -89,7 +91,7 @@ export async function registerSwaggerDocs(app: FastifyInstance, env: AppEnv): Pr
           "HTTP + WebSocket gateway para sessões de agente Pi com autenticação por API key e isolamento multi-tenant.",
         version: "0.1.0",
       },
-      servers: [{ url: `http://${env.HOST}:${env.PORT}`, description: "Development server" }],
+      servers: [{ url: docsServerUrl, description: "Swagger Try it out base URL" }],
       tags: [
         { name: "health", description: "Service health endpoints" },
         { name: "sessions", description: "Session lifecycle and messaging APIs" },

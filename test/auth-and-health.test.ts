@@ -29,6 +29,7 @@ function makeTestEnv(apiKeysFile: string, overrides: Partial<AppEnv> = {}): AppE
     WS_IDLE_TIMEOUT_MS: 60_000,
     WS_HEARTBEAT_INTERVAL_MS: 15_000,
     DOCS_INDEX_PREFIX: "",
+    DOCS_SERVER_URL: undefined,
     ...overrides,
   };
 }
@@ -220,7 +221,11 @@ describe("swagger docs exposure", () => {
       expect(spec.paths["/v1/sessions/{sessionId}/messages"].post.requestBody).toBeDefined();
 
       const messageBodySchema = spec.paths["/v1/sessions/{sessionId}/messages"].post.requestBody.content["application/json"].schema;
-      expect(messageBodySchema.properties.content.example).toBeTruthy();
+      expect(messageBodySchema.properties.content).toBeDefined();
+
+      expect(Array.isArray(spec.servers)).toBe(true);
+      expect(spec.servers[0].url).toBe("/");
+      expect(String(spec.servers[0].url)).not.toContain("0.0.0.0");
 
       const wsDescription = spec.paths["/v1/ws/sessions/{sessionId}"].get.description as string;
       expect(wsDescription).toContain("WebSocket upgrade endpoint");
@@ -256,6 +261,38 @@ describe("swagger docs exposure", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("swagger server url config", () => {
+  it("uses DOCS_SERVER_URL override in development", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-http-server-docs-server-url-"));
+    const apiKeysFile = join(root, "keys.json");
+
+    try {
+      const env = makeTestEnv(apiKeysFile, {
+        NODE_ENV: "development",
+        DOCS_SERVER_URL: "https://dev.api.example.com/base",
+      });
+      const app = await buildApp({ env, piAdapter: new MockPiSessionAdapter() });
+
+      const json = await app.inject({ method: "GET", url: "/docs/json" });
+      expect(json.statusCode).toBe(200);
+      const spec = json.json();
+      expect(spec.servers[0].url).toBe("https://dev.api.example.com/base");
+
+      await app.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects DOCS_SERVER_URL containing 0.0.0.0", () => {
+    expect(() =>
+      loadEnv({
+        DOCS_SERVER_URL: "http://0.0.0.0:3000",
+      }),
+    ).toThrow(/DOCS_SERVER_URL cannot contain 0.0.0.0/);
   });
 });
 

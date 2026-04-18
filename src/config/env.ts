@@ -35,6 +35,7 @@ const EnvSchema = z.object({
   WS_IDLE_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
   WS_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(15_000),
   DOCS_INDEX_PREFIX: z.string().default(""),
+  DOCS_SERVER_URL: z.string().optional(),
 });
 
 export type AppEnv = z.infer<typeof EnvSchema>;
@@ -57,6 +58,10 @@ export function loadEnv(raw: NodeJS.ProcessEnv = process.env): AppEnv {
 
   if (env.NODE_ENV === "production" && env.CORS_ORIGINS.trim() === "*") {
     throw new Error("Invalid environment configuration: CORS_ORIGINS cannot be '*' in production");
+  }
+
+  if (env.DOCS_SERVER_URL?.includes("0.0.0.0")) {
+    throw new Error("Invalid environment configuration: DOCS_SERVER_URL cannot contain 0.0.0.0");
   }
 
   return env;

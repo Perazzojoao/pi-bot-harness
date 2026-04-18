@@ -122,6 +122,13 @@ Eventos servidor -> cliente:
 - Compatibilidade extra: foi adicionado fallback explícito para servir assets estáticos críticos do Swagger UI quando necessário (evita tela branca por 404)
 - Especificação:
   - `GET /docs/json` (OpenAPI JSON)
+- Base URL do Try it out:
+  - por padrão usa `servers: [{ url: "/" }]` (relativa/origin atual, robusta para proxy)
+  - override opcional via `DOCS_SERVER_URL` (ex.: `https://dev.api.example.com/base`)
+  - **não** use `0.0.0.0` aqui
+- `HOST` vs URL pública:
+  - `HOST` define endereço de bind do servidor (ex.: `0.0.0.0`) e não deve ser usado como URL pública no Swagger
+  - `DOCS_SERVER_URL` define URL pública para o Try it out
 - Reverse proxy/subpath:
   - use `DOCS_INDEX_PREFIX` (ex.: `/internal/pi-http`) para gerar links corretos no HTML da UI
 - Em produção, essas rotas não são registradas e respondem `404`
