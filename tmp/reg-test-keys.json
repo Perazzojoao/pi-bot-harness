@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "keys": [
+    {
+      "id": "69f889724e9d76d580de",
+      "label": "A",
+      "prefix": "pk_live_Mejz",
+      "hash": "8e4e9db9811ab15abfb4f1ace65d795ba70ea9b2070bf941c611adddd89b9957",
+      "createdAt": "2026-04-18T18:47:01.884Z",
+      "lastUsedAt": "2026-04-18T18:47:01.903Z"
+    },
+    {
+      "id": "b8bb54e25ed0656a168c",
+      "label": "B",
+      "prefix": "pk_live_JKau",
+      "hash": "0362ce64e117efe64a5ee7f1c245eee56b16e090eea896f407301003e03799e0",
+      "createdAt": "2026-04-18T18:47:01.885Z",
+      "lastUsedAt": "2026-04-18T18:47:01.897Z"
+    }
+  ]
+}

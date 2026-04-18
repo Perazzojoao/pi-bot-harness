@@ -1,0 +1,17 @@
+import type { AppEnv } from "../config/env.js";
+import type { ApiKeyMetadata } from "./api.js";
+import type { ApiKeyStore } from "../services/api-key-store.js";
+import type { PiSessionAdapter } from "../services/pi/types.js";
+
+declare module "fastify" {
+  interface FastifyRequest {
+    apiKey?: ApiKeyMetadata;
+    wsClientIp?: string;
+  }
+
+  interface FastifyInstance {
+    appEnv: AppEnv;
+    apiKeyStore: ApiKeyStore;
+    piAdapter: PiSessionAdapter;
+  }
+}

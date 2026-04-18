@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "keys": [
+    {
+      "id": "6acb225cdb376b1893a8",
+      "label": "audit",
+      "prefix": "pk_live_jU5-",
+      "hash": "150baed70832eb439ffca8ca25e624fe627c6fc66c7b6a9859bdefdbc2966956",
+      "createdAt": "2026-04-18T18:37:48.399Z",
+      "lastUsedAt": "2026-04-18T18:37:48.433Z"
+    }
+  ]
+}

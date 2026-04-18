@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "keys": [
+    {
+      "id": "f32993125c052e8dea0e",
+      "label": "A",
+      "prefix": "pk_live_vXdP",
+      "hash": "71d448f208ddb55bab62dc779072dc4da1d74149520a345d5fd308c2b9d68d7e",
+      "createdAt": "2026-04-18T18:49:53.841Z",
+      "lastUsedAt": "2026-04-18T18:49:53.861Z"
+    },
+    {
+      "id": "9a6dc0a96024aa633dd0",
+      "label": "B",
+      "prefix": "pk_live_WEv2",
+      "hash": "210dbcdbdd315a41c63dab6138a56d365778465a25a75f5547bfa14e0d77ccd8",
+      "createdAt": "2026-04-18T18:49:53.842Z",
+      "lastUsedAt": "2026-04-18T18:49:53.854Z"
+    }
+  ]
+}
