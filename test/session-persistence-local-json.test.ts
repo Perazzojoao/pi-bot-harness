@@ -42,15 +42,36 @@ describe("LocalJsonSessionPersistence", () => {
       expect(listed[0]?.id).toBe("s1");
 
       const user = buildMessage("s1", "user", "hello");
+      const reasoning = {
+        ...buildMessage("s1", "reasoning", "thinking chunk"),
+        metadata: {
+          streamEventType: "thinking",
+          contentIndex: 0,
+        },
+      };
+      const toolCall = {
+        ...buildMessage("s1", "tool_call", JSON.stringify({ name: "search_docs", arguments: { q: "pi" } })),
+        metadata: {
+          streamEventType: "toolcall",
+          contentIndex: 1,
+          toolName: "search_docs",
+        },
+      };
       const assistant = buildMessage("s1", "assistant", "world");
-      await persistence.appendMessages("s1", [user, assistant]);
+      await persistence.appendMessages("s1", [user, reasoning, toolCall, assistant]);
 
       const messages = await persistence.listMessages("s1");
-      expect(messages).toHaveLength(2);
+      expect(messages).toHaveLength(4);
       expect(messages[0]).toBeDefined();
       expect(messages[1]).toBeDefined();
+      expect(messages[2]).toBeDefined();
+      expect(messages[3]).toBeDefined();
       expect(messages[0]?.content).toBe("hello");
-      expect(messages[1]?.content).toBe("world");
+      expect(messages[1]?.role).toBe("reasoning");
+      expect(messages[2]?.role).toBe("tool_call");
+      expect(messages[1]?.metadata).toEqual({ streamEventType: "thinking", contentIndex: 0 });
+      expect(messages[2]?.metadata).toEqual({ streamEventType: "toolcall", contentIndex: 1, toolName: "search_docs" });
+      expect(messages[3]?.content).toBe("world");
 
       const indexRaw = await readFile(join(baseDir, "index.json"), "utf8");
       const index = JSON.parse(indexRaw) as { version: number; sessions: SessionRecord[] };
@@ -64,7 +85,7 @@ describe("LocalJsonSessionPersistence", () => {
         messages: MessageRecord[];
       };
       expect(sessionFile.version).toBe(1);
-      expect(sessionFile.messages).toHaveLength(2);
+      expect(sessionFile.messages).toHaveLength(4);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

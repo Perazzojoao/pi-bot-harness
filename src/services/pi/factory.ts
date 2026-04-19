@@ -280,6 +280,8 @@ export async function createPiAdapter(
       authStorage: runtime.authStorage,
       modelRegistry: runtime.modelRegistry,
       persistence,
+      thinkingEnabled: env.THINKING_ENABLED,
+      toolCallEnabled: env.TOOL_CALL_ENABLED,
       logger,
     });
   } catch (error) {

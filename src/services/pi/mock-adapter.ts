@@ -2,7 +2,7 @@ import type { MessageRecord, SessionRecord } from "../../types/api.js";
 import { randomId } from "../../utils/crypto.js";
 import { nowIso } from "../../utils/time.js";
 import type { SessionPersistence } from "../session-persistence/types.js";
-import type { PiSessionAdapter } from "./types.js";
+import type { PiSessionAdapter, PiStreamEvent } from "./types.js";
 
 export class MockPiSessionAdapter implements PiSessionAdapter {
   private readonly abortedSessions = new Set<string>();
@@ -57,7 +57,7 @@ export class MockPiSessionAdapter implements PiSessionAdapter {
     sessionId: string;
     role: "user" | "system";
     content: string;
-    onEvent: (event: { type: "delta" | "done" | "error" | "status"; data: string }) => void;
+    onEvent: (event: PiStreamEvent) => void;
   }): Promise<void> {
     const session = await this.persistence.getSession(input.sessionId);
     if (!session) throw new Error("Session not found");

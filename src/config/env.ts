@@ -38,6 +38,8 @@ const EnvSchema = z.object({
   WS_MAX_CONNECTIONS_PER_IP: z.coerce.number().int().positive().default(20),
   WS_IDLE_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
   WS_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(15_000),
+  THINKING_ENABLED: booleanFromEnv.default(true),
+  TOOL_CALL_ENABLED: booleanFromEnv.default(true),
   DOCS_INDEX_PREFIX: z.string().default(""),
   DOCS_SERVER_URL: z.string().optional(),
 });

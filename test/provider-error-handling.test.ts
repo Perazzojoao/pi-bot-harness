@@ -14,7 +14,7 @@ import { InMemorySessionPersistence } from "../src/services/session-persistence/
 import type { PiSessionAdapter, PiStreamEvent } from "../src/services/pi/types.js";
 import type { MessageRecord, SessionRecord } from "../src/types/api.js";
 
-function makeTestEnv(apiKeysFile: string): AppEnv {
+function makeTestEnv(apiKeysFile: string, overrides: Partial<AppEnv> = {}): AppEnv {
   return {
     NODE_ENV: "test",
     HOST: "127.0.0.1",
@@ -39,8 +39,11 @@ function makeTestEnv(apiKeysFile: string): AppEnv {
     WS_MAX_CONNECTIONS_PER_IP: 20,
     WS_IDLE_TIMEOUT_MS: 60_000,
     WS_HEARTBEAT_INTERVAL_MS: 15_000,
+    THINKING_ENABLED: true,
+    TOOL_CALL_ENABLED: true,
     DOCS_INDEX_PREFIX: "",
     DOCS_SERVER_URL: undefined,
+    ...overrides,
   };
 }
 
@@ -123,10 +126,10 @@ class ProviderFailureAdapter implements PiSessionAdapter {
   }
 }
 
-async function createFixture() {
+async function createFixture(envOverrides: Partial<AppEnv> = {}) {
   const root = await mkdtemp(join(tmpdir(), "pi-http-provider-error-test-"));
   const apiKeysFile = join(root, "keys.json");
-  const env = makeTestEnv(apiKeysFile);
+  const env = makeTestEnv(apiKeysFile, envOverrides);
   const apiKeyStore = new ApiKeyStore(apiKeysFile);
   const piAdapter = new ProviderFailureAdapter();
   const app = await buildApp({ env, apiKeyStore, piAdapter });
@@ -174,6 +177,7 @@ describe("provider error handling", () => {
       });
       const messages = list.json().data as MessageRecord[];
       expect(messages.some((message) => message.role === "assistant" && message.content.trim().length === 0)).toBe(false);
+      expect(messages.some((message) => message.role === "reasoning" || message.role === "tool_call")).toBe(false);
     } finally {
       await fixture.cleanup();
     }
@@ -196,23 +200,35 @@ describe("provider error handling", () => {
         headers: { "x-api-key": key.plaintextKey },
       });
 
+      const events: Record<string, unknown>[] = [];
+      const onMessage = (raw: WebSocket.RawData) => {
+        const event = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+        events.push(event);
+      };
+      ws.on("message", onMessage);
+
       ws.send(JSON.stringify({ type: "message", payload: { role: "user", content: "ws-rate-limit" } }));
 
       const errorEvent = await new Promise<Record<string, unknown>>((resolve, reject) => {
         const timeout = setTimeout(() => reject(new Error("Timed out waiting for WS error event")), 3000);
 
-        const onMessage = (raw: WebSocket.RawData) => {
-          const event = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
-          if (event.type === "error") {
+        const poll = () => {
+          const found = events.find((event) => event.type === "error");
+          if (found) {
             clearTimeout(timeout);
-            ws.off("message", onMessage);
-            resolve(event);
+            resolve(found);
+            return;
           }
+          setTimeout(poll, 10);
         };
 
-        ws.on("message", onMessage);
+        poll();
       });
 
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      const errorEvents = events.filter((event) => event.type === "error");
+      expect(errorEvents).toHaveLength(1);
       expect(errorEvent.type).toBe("error");
       expect(errorEvent.sessionId).toBe(sessionId);
       expect(typeof errorEvent.runId).toBe("string");
@@ -225,6 +241,7 @@ describe("provider error handling", () => {
       expect(typeof errorBody.message).toBe("string");
       expect(String(errorBody.message).trim().length).toBeGreaterThan(0);
 
+      ws.off("message", onMessage);
       ws.terminate();
     } finally {
       await fixture.cleanup();
@@ -244,6 +261,8 @@ describe("provider error handling", () => {
       authStorage,
       modelRegistry,
       persistence,
+      thinkingEnabled: true,
+      toolCallEnabled: true,
     });
 
     const sessionId = "sdk-test-session";
@@ -280,6 +299,7 @@ describe("provider error handling", () => {
 
     const messages = await adapter.listMessages(sessionId);
     expect(messages.some((message) => message.role === "assistant")).toBe(false);
+    expect(messages.some((message) => message.role === "reasoning" || message.role === "tool_call")).toBe(false);
     expect(events.some((event) => event.type === "error" && event.data.trim().length > 0)).toBe(true);
   });
 });
