@@ -12,6 +12,7 @@ import { websocketRoutes } from "./routes/ws.js";
 import { ApiKeyStore } from "./services/api-key-store.js";
 import { createPiAdapter } from "./services/pi/factory.js";
 import type { PiSessionAdapter } from "./services/pi/types.js";
+import { SessionRunManager } from "./services/session-run-manager.js";
 
 interface BuildAppOptions {
   env?: AppEnv;
@@ -44,6 +45,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   const piAdapter = options.piAdapter ?? (await createPiAdapter(env, app.log));
   app.decorate("piAdapter", piAdapter);
+  app.decorate("sessionRunManager", new SessionRunManager(piAdapter, app.log));
 
   await app.register(websocket, {
     options: {

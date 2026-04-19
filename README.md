@@ -110,8 +110,23 @@ Eventos servidor -> cliente:
 {"type":"status","data":"streaming"}
 {"type":"delta","data":"..."}
 {"type":"done","data":"..."}
-{"type":"error","data":"..."}
+{"type":"error","error":{"code":"PROVIDER_RATE_LIMIT","message":"Provider rate limit exceeded. Try again shortly.","details":{"status":429}},"sessionId":"...","runId":"..."}
 ```
+
+## Erros esperados (HTTP/WS)
+
+HTTP (`POST /v1/sessions/:sessionId/messages`):
+- `429 PROVIDER_RATE_LIMIT` — upstream throttling/quota
+- `504 PROVIDER_TIMEOUT` — timeout no provider
+- `502 PROVIDER_AUTH_ERROR` — falha de autenticação/configuração no provider (upstream)
+- `503 PROVIDER_UNAVAILABLE` — indisponibilidade temporária do provider
+- `400 PROVIDER_BAD_REQUEST` — payload rejeitado pelo provider
+- `500 PROVIDER_ERROR` — erro não classificado
+
+WS (`/v1/ws/sessions/:sessionId`):
+- erros sempre no formato padronizado:
+  - `{ type: "error", error: { code, message, details? }, sessionId?, runId? }`
+- erros de provider seguem os mesmos códigos normalizados quando aplicável.
 
 ## Swagger / OpenAPI
 

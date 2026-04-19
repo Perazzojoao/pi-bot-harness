@@ -14,6 +14,8 @@ import {
   sendMessageSchema,
   sessionIdParamSchema,
 } from "../utils/validation.js";
+import { SessionBusyError } from "../services/session-run-manager.js";
+import { normalizeProviderError } from "../utils/provider-error.js";
 
 const sessionIdParamsJsonSchema = {
   type: "object",
@@ -210,12 +212,22 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
                 ...apiErrorSchema.properties.error,
                 properties: {
                   ...apiErrorSchema.properties.error.properties,
-                  code: { type: "string", examples: ["SESSION_ENDED"] },
-                  message: { type: "string", examples: ["Session has been ended and cannot accept new messages"] },
+                  code: { type: "string", examples: ["SESSION_ENDED", "SESSION_BUSY"] },
+                  message: {
+                    type: "string",
+                    examples: [
+                      "Session has been ended and cannot accept new messages",
+                      "Session is already processing another run",
+                    ],
+                  },
                 },
               },
             },
           },
+          429: apiErrorSchema,
+          502: apiErrorSchema,
+          503: apiErrorSchema,
+          504: apiErrorSchema,
           500: apiErrorSchema,
         },
       },
@@ -226,14 +238,17 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
         const payload = sendMessageSchema.parse(request.body);
         const session = await getOwnedSessionOrReply(app, request, sessionId);
         if (!session) return sendError(reply, 404, "NOT_FOUND", "Session not found");
+        if (!request.apiKey) return sendError(reply, 401, "UNAUTHORIZED", "Missing API key context");
         if (session.status === "ended") {
           return sendError(reply, 409, "SESSION_ENDED", "Session has been ended and cannot accept new messages");
         }
 
-        const messages = await app.piAdapter.sendMessage({
+        const { messages } = await app.sessionRunManager.executeMessage({
           sessionId,
+          ownerApiKeyId: request.apiKey.id,
           role: payload.role,
           content: payload.content,
+          source: "http",
         });
         return reply.code(201).send({ data: messages });
       } catch (error) {
@@ -243,9 +258,16 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
         if (isSessionEndedError(error)) {
           return sendError(reply, 409, "SESSION_ENDED", "Session has been ended and cannot accept new messages");
         }
+        if (error instanceof SessionBusyError) {
+          return sendError(reply, 409, "SESSION_BUSY", "Session is already processing another run", {
+            sessionId: error.sessionId,
+            runId: error.runId,
+          });
+        }
 
-        request.log.error({ err: error }, "send-message-failed");
-        return sendError(reply, 500, "INTERNAL_ERROR", "Failed to process message");
+        const mapped = normalizeProviderError(error);
+        request.log.error({ err: error, mapped }, "send-message-failed");
+        return sendError(reply, mapped.httpStatus, mapped.code, mapped.message, mapped.details);
       }
     },
   );

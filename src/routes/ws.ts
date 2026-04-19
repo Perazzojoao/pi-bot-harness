@@ -1,16 +1,35 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type WebSocket from "ws";
 import { authenticateApiKey } from "../middleware/auth.js";
+import { SessionBusyError } from "../services/session-run-manager.js";
+import { normalizeProviderError } from "../utils/provider-error.js";
 import { sessionIdParamSchema, wsClientMessageSchema } from "../utils/validation.js";
 
 function socketSend(socket: WebSocket, payload: unknown): void {
-  if (socket.readyState === socket.OPEN) {
+  if (socket.readyState === 1) {
     socket.send(JSON.stringify(payload));
   }
 }
 
 function getClientIp(request: FastifyRequest): string {
   return (request.headers["x-forwarded-for"] as string | undefined)?.split(",")[0]?.trim() || request.ip;
+}
+
+function sendWsError(
+  socket: WebSocket,
+  error: { code: string; message: string; details?: unknown },
+  context?: { sessionId?: string; runId?: string },
+): void {
+  socketSend(socket, {
+    type: "error",
+    error: {
+      code: error.code,
+      message: error.message?.trim() || "Unknown websocket error",
+      ...(error.details === undefined ? {} : { details: error.details }),
+    },
+    ...(context?.sessionId ? { sessionId: context.sessionId } : {}),
+    ...(context?.runId ? { runId: context.runId } : {}),
+  });
 }
 
 export async function websocketRoutes(app: FastifyInstance): Promise<void> {
@@ -20,7 +39,6 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
   app.route({
     method: "GET",
     url: "/v1/ws/sessions/:sessionId",
-    websocket: true,
     schema: {
       hide: true,
     },
@@ -30,8 +48,8 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
       if (!authenticated) return;
       request.wsClientIp = getClientIp(request);
     },
-    handler: (_request, reply) => {
-      void reply.code(400).send({ error: { code: "BAD_REQUEST", message: "Expected websocket upgrade" } });
+    handler: () => {
+      // HTTP fallback is handled by @fastify/websocket internals during upgrade path.
     },
     wsHandler: (socket, request) => {
       const apiKey = request.apiKey;
@@ -44,14 +62,14 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
 
       const keyCount = connectionsByApiKey.get(apiKey.id) ?? 0;
       if (keyCount >= app.appEnv.WS_MAX_CONNECTIONS_PER_API_KEY) {
-        socketSend(socket, { type: "error", error: { code: "WS_LIMIT", message: "Too many websocket connections for API key" } });
+        sendWsError(socket, { code: "WS_LIMIT", message: "Too many websocket connections for API key" });
         socket.close(1013, "ws-key-limit");
         return;
       }
 
       const ipCount = connectionsByIp.get(clientIp) ?? 0;
       if (ipCount >= app.appEnv.WS_MAX_CONNECTIONS_PER_IP) {
-        socketSend(socket, { type: "error", error: { code: "WS_LIMIT", message: "Too many websocket connections for IP" } });
+        sendWsError(socket, { code: "WS_LIMIT", message: "Too many websocket connections for IP" });
         socket.close(1013, "ws-ip-limit");
         return;
       }
@@ -61,6 +79,7 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
 
       let idleTimer: NodeJS.Timeout | undefined;
       let heartbeatTimer: NodeJS.Timeout | undefined;
+      let unsubscribeFromRunBus: (() => void) | undefined;
 
       const cleanup = (): void => {
         const currentByKey = connectionsByApiKey.get(apiKey.id) ?? 1;
@@ -75,12 +94,13 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
 
         if (idleTimer) clearTimeout(idleTimer);
         if (heartbeatTimer) clearInterval(heartbeatTimer);
+        unsubscribeFromRunBus?.();
       };
 
       const resetIdleTimer = (): void => {
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
-          socketSend(socket, { type: "error", error: { code: "WS_IDLE_TIMEOUT", message: "Idle timeout" } });
+          sendWsError(socket, { code: "WS_IDLE_TIMEOUT", message: "Idle timeout" });
           socket.close(1001, "idle-timeout");
         }, app.appEnv.WS_IDLE_TIMEOUT_MS);
       };
@@ -97,10 +117,7 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
 
       const paramsResult = sessionIdParamSchema.safeParse(request.params);
       if (!paramsResult.success) {
-        socketSend(socket, {
-          type: "error",
-          error: { code: "VALIDATION_ERROR", message: "Invalid session id" },
-        });
+        sendWsError(socket, { code: "VALIDATION_ERROR", message: "Invalid session id" });
         socket.close(1008, "invalid-session");
         return;
       }
@@ -108,13 +125,33 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
       const sessionId = paramsResult.data.sessionId;
       void app.piAdapter.getSession(sessionId).then((session) => {
         if (!session || session.ownerApiKeyId !== apiKey.id) {
-          socketSend(socket, {
-            type: "error",
-            error: { code: "NOT_FOUND", message: "Session not found" },
-          });
+          sendWsError(socket, { code: "NOT_FOUND", message: "Session not found" }, { sessionId });
           socket.close(1008, "session-not-found");
           return;
         }
+
+        unsubscribeFromRunBus = app.sessionRunManager.subscribe(sessionId, (event) => {
+          if (event.type === "error") {
+            const mapped = normalizeProviderError(new Error(event.data));
+            sendWsError(
+              socket,
+              {
+                code: mapped.code,
+                message: mapped.message,
+                ...(mapped.details ? { details: mapped.details } : {}),
+              },
+              { sessionId: event.sessionId, runId: event.runId },
+            );
+            return;
+          }
+
+          socketSend(socket, {
+            type: event.type,
+            data: event.data,
+            runId: event.runId,
+            sessionId: event.sessionId,
+          });
+        });
 
         socketSend(socket, { type: "ready", sessionId });
 
@@ -123,10 +160,7 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
 
           const byteLength = Buffer.byteLength(raw.toString("utf8"), "utf8");
           if (byteLength > app.appEnv.WS_MAX_PAYLOAD_BYTES) {
-            socketSend(socket, {
-              type: "error",
-              error: { code: "PAYLOAD_TOO_LARGE", message: "Websocket payload too large" },
-            });
+            sendWsError(socket, { code: "PAYLOAD_TOO_LARGE", message: "Websocket payload too large" }, { sessionId });
             socket.close(1009, "payload-too-large");
             return;
           }
@@ -135,19 +169,13 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
           try {
             parsed = JSON.parse(raw.toString("utf8"));
           } catch {
-            socketSend(socket, {
-              type: "error",
-              error: { code: "BAD_JSON", message: "Payload must be valid JSON" },
-            });
+            sendWsError(socket, { code: "BAD_JSON", message: "Payload must be valid JSON" }, { sessionId });
             return;
           }
 
           const input = wsClientMessageSchema.safeParse(parsed);
           if (!input.success) {
-            socketSend(socket, {
-              type: "error",
-              error: { code: "VALIDATION_ERROR", message: "Invalid websocket message shape" },
-            });
+            sendWsError(socket, { code: "VALIDATION_ERROR", message: "Invalid websocket message shape" }, { sessionId });
             return;
           }
 
@@ -159,10 +187,7 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
           if (input.data.type === "abort") {
             void app.piAdapter.abortSession(sessionId, input.data.payload?.reason).then((updated) => {
               if (!updated || updated.ownerApiKeyId !== apiKey.id) {
-                socketSend(socket, {
-                  type: "error",
-                  error: { code: "NOT_FOUND", message: "Session not found" },
-                });
+                sendWsError(socket, { code: "NOT_FOUND", message: "Session not found" }, { sessionId });
                 return;
               }
 
@@ -171,22 +196,48 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
             return;
           }
 
-          void app.piAdapter
-            .streamMessage({
+          void app.sessionRunManager
+            .executeMessage({
               sessionId,
+              ownerApiKeyId: apiKey.id,
               role: input.data.payload.role,
               content: input.data.payload.content,
-              onEvent: (event) => socketSend(socket, event),
+              source: "ws",
             })
             .catch((error) => {
               const message = (error as Error).message;
-              socketSend(socket, {
-                type: "error",
-                error: {
-                  code: message.toLowerCase().includes("session ended") ? "SESSION_ENDED" : "STREAM_FAILED",
-                  message,
+
+              if (error instanceof SessionBusyError) {
+                sendWsError(
+                  socket,
+                  {
+                    code: "SESSION_BUSY",
+                    message: "Session is already processing another run",
+                    details: {
+                      sessionId: error.sessionId,
+                      runId: error.runId,
+                    },
+                  },
+                  { sessionId, runId: error.runId },
+                );
+                return;
+              }
+
+              if (message.toLowerCase().includes("session ended")) {
+                sendWsError(socket, { code: "SESSION_ENDED", message }, { sessionId });
+                return;
+              }
+
+              const mapped = normalizeProviderError(error);
+              sendWsError(
+                socket,
+                {
+                  code: mapped.code,
+                  message: mapped.message,
+                  ...(mapped.details ? { details: mapped.details } : {}),
                 },
-              });
+                { sessionId },
+              );
             });
         });
       });

@@ -87,7 +87,11 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
 
     await entry.agent.prompt(input.content);
 
-    const assistantText = entry.agent.getLastAssistantText() ?? "";
+    const assistantText = (entry.agent.getLastAssistantText() ?? "").trim();
+    if (!assistantText) {
+      throw new Error("Provider returned empty assistant response");
+    }
+
     const assistant = this.pushMessage(entry, "assistant", assistantText);
     out.push(assistant);
 
@@ -116,9 +120,6 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
         completeText += event.assistantMessageEvent.delta;
         input.onEvent({ type: "delta", data: event.assistantMessageEvent.delta });
       }
-      if (event.type === "agent_end") {
-        input.onEvent({ type: "done", data: "completed" });
-      }
     });
 
     try {
@@ -129,11 +130,19 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
       }
 
       await entry.agent.prompt(input.content);
-      this.pushMessage(entry, "assistant", completeText || entry.agent.getLastAssistantText() || "");
+
+      const assistantContent = (completeText || entry.agent.getLastAssistantText() || "").trim();
+      if (!assistantContent) {
+        throw new Error("Provider returned empty assistant response");
+      }
+
+      const assistant = this.pushMessage(entry, "assistant", assistantContent);
       this.touchSession(entry, "idle");
+      input.onEvent({ type: "done", data: assistant.id });
     } catch (error) {
       this.touchSession(entry, "aborted");
-      input.onEvent({ type: "error", data: (error as Error).message });
+      input.onEvent({ type: "error", data: (error as Error).message || "Provider request failed" });
+      throw error;
     } finally {
       unsubscribe();
       delete entry.abortController;
