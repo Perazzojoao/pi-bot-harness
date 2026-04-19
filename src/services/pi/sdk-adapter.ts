@@ -1,12 +1,7 @@
-import { getModel } from "@mariozechner/pi-ai";
-import {
-  AuthStorage,
-  ModelRegistry,
-  SessionManager,
-  SettingsManager,
-  createAgentSession,
-} from "@mariozechner/pi-coding-agent";
-import type { AgentSession } from "@mariozechner/pi-coding-agent";
+import type { Api, Model } from "@mariozechner/pi-ai";
+import { SessionManager, SettingsManager, createAgentSession } from "@mariozechner/pi-coding-agent";
+import type { AgentSession, AuthStorage, ModelRegistry } from "@mariozechner/pi-coding-agent";
+import type { FastifyBaseLogger } from "fastify";
 import type { MessageRecord, SessionRecord } from "../../types/api.js";
 import { randomId } from "../../utils/crypto.js";
 import { nowIso } from "../../utils/time.js";
@@ -21,29 +16,23 @@ type RuntimeSession = {
 
 export class SdkPiSessionAdapter implements PiSessionAdapter {
   private readonly sessions = new Map<string, RuntimeSession>();
-  private readonly authStorage = AuthStorage.inMemory();
-  private readonly modelRegistry = ModelRegistry.inMemory(this.authStorage);
 
   constructor(
     private readonly config: {
-      provider: string;
-      model: string;
-      apiKey?: string;
+      model: Model<Api>;
       cwd: string;
+      authStorage: AuthStorage;
+      modelRegistry: ModelRegistry;
+      logger?: FastifyBaseLogger;
     },
-  ) {
-    if (config.apiKey) {
-      this.authStorage.setRuntimeApiKey(config.provider, config.apiKey);
-    }
-  }
+  ) {}
 
   async createSession(input: { ownerApiKeyId: string; metadata?: Record<string, unknown> }): Promise<SessionRecord> {
-    const model = getModel(this.config.provider as never, this.config.model as never);
     const { session } = await createAgentSession({
-      model,
+      model: this.config.model,
       cwd: this.config.cwd,
-      authStorage: this.authStorage,
-      modelRegistry: this.modelRegistry,
+      authStorage: this.config.authStorage,
+      modelRegistry: this.config.modelRegistry,
       sessionManager: SessionManager.inMemory(this.config.cwd),
       settingsManager: SettingsManager.inMemory(),
     });
@@ -59,6 +48,16 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
     };
 
     this.sessions.set(record.id, { session: record, agent: session, messages: [] });
+    this.config.logger?.info(
+      {
+        sessionId: record.id,
+        provider: this.config.model.provider,
+        model: this.config.model.id,
+        api: this.config.model.api,
+        baseUrl: this.config.model.baseUrl,
+      },
+      "sdk-session-created",
+    );
     return record;
   }
 
@@ -85,11 +84,29 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
     const user = this.pushMessage(entry, input.role, input.content);
     out.push(user);
 
-    await entry.agent.prompt(input.content);
+    let deltaCount = 0;
+    let lastEventType: string | undefined;
+    let lastAssistantEventType: string | undefined;
+
+    const unsubscribe = entry.agent.subscribe((event) => {
+      lastEventType = event.type;
+      if (event.type === "message_update") {
+        lastAssistantEventType = event.assistantMessageEvent.type;
+        if (event.assistantMessageEvent.type === "text_delta") {
+          deltaCount += 1;
+        }
+      }
+    });
+
+    try {
+      await entry.agent.prompt(input.content);
+    } finally {
+      unsubscribe();
+    }
 
     const assistantText = (entry.agent.getLastAssistantText() ?? "").trim();
     if (!assistantText) {
-      throw new Error("Provider returned empty assistant response");
+      throw new Error(this.buildEmptyAssistantError({ deltaCount, lastEventType, lastAssistantEventType }));
     }
 
     const assistant = this.pushMessage(entry, "assistant", assistantText);
@@ -115,8 +132,18 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
     entry.abortController = abortController;
 
     let completeText = "";
+    let deltaCount = 0;
+    let lastEventType: string | undefined;
+    let lastAssistantEventType: string | undefined;
+
     const unsubscribe = entry.agent.subscribe((event) => {
+      lastEventType = event.type;
+      if (event.type === "message_update") {
+        lastAssistantEventType = event.assistantMessageEvent.type;
+      }
+
       if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+        deltaCount += 1;
         completeText += event.assistantMessageEvent.delta;
         input.onEvent({ type: "delta", data: event.assistantMessageEvent.delta });
       }
@@ -133,7 +160,7 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
 
       const assistantContent = (completeText || entry.agent.getLastAssistantText() || "").trim();
       if (!assistantContent) {
-        throw new Error("Provider returned empty assistant response");
+        throw new Error(this.buildEmptyAssistantError({ deltaCount, lastEventType, lastAssistantEventType }));
       }
 
       const assistant = this.pushMessage(entry, "assistant", assistantContent);
@@ -178,6 +205,19 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
   private touchSession(entry: RuntimeSession, status: SessionRecord["status"]): void {
     entry.session.status = status;
     entry.session.updatedAt = nowIso();
+  }
+
+  private buildEmptyAssistantError(input: {
+    deltaCount: number;
+    lastEventType: string | undefined;
+    lastAssistantEventType: string | undefined;
+  }): string {
+    return (
+      "Provider returned empty assistant response " +
+      `provider=${this.config.model.provider} model=${this.config.model.id} api=${this.config.model.api} baseUrl=${this.config.model.baseUrl} ` +
+      `deltaCount=${input.deltaCount} lastEventType=${input.lastEventType ?? "none"} ` +
+      `lastAssistantEventType=${input.lastAssistantEventType ?? "none"}`
+    );
   }
 
   private pushMessage(entry: RuntimeSession, role: MessageRecord["role"], content: string): MessageRecord {

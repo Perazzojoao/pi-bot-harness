@@ -1,11 +1,12 @@
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
-import { loadEnv, type AppEnv } from "../src/config/env.js";
+import { loadEnv, resolveAppPath, type AppEnv } from "../src/config/env.js";
 import { ApiKeyStore } from "../src/services/api-key-store.js";
 import { MockPiSessionAdapter } from "../src/services/pi/mock-adapter.js";
+import { SdkPiSessionAdapter } from "../src/services/pi/sdk-adapter.js";
 
 function makeTestEnv(apiKeysFile: string, overrides: Partial<AppEnv> = {}): AppEnv {
   return {
@@ -21,6 +22,8 @@ function makeTestEnv(apiKeysFile: string, overrides: Partial<AppEnv> = {}): AppE
     PI_ADAPTER_MODE: "mock",
     PI_PROVIDER: "openai",
     PI_MODEL: "gpt-5.4",
+    PI_MODELS_JSON_PATH: undefined,
+    IS_LOCAL_LLM: false,
     PI_CWD: process.cwd(),
     ALLOW_WS_QUERY_API_KEY: false,
     WS_MAX_PAYLOAD_BYTES: 65_536,
@@ -32,6 +35,38 @@ function makeTestEnv(apiKeysFile: string, overrides: Partial<AppEnv> = {}): AppE
     DOCS_SERVER_URL: undefined,
     ...overrides,
   };
+}
+
+const projectModelsJsonPath = resolveAppPath(".pi/agent/models.json");
+const homeModelsJsonPath = join(homedir(), ".pi", "agent", "models.json");
+
+type FileSnapshot = {
+  existed: boolean;
+  content?: string;
+};
+
+async function snapshotFile(path: string): Promise<FileSnapshot> {
+  try {
+    const content = await readFile(path, "utf8");
+    return { existed: true, content };
+  } catch {
+    return { existed: false };
+  }
+}
+
+async function writeModelsJson(path: string, value: unknown): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, JSON.stringify(value, null, 2), "utf8");
+}
+
+async function restoreFile(path: string, snapshot: FileSnapshot): Promise<void> {
+  if (snapshot.existed) {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, snapshot.content ?? "", "utf8");
+    return;
+  }
+
+  await rm(path, { force: true });
 }
 
 async function createFixture() {
@@ -319,6 +354,8 @@ describe("production sdk fail-fast", () => {
 
       expect(thrown).toBeInstanceOf(Error);
       expect((thrown as Error).message).toMatch(/SDK preflight failed in production/);
+      expect((thrown as Error).message).toMatch(/unknown model/i);
+      expect((thrown as Error).message).toMatch(/openai\/__invalid_model__/i);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -340,6 +377,385 @@ describe("production sdk fail-fast", () => {
       const res = await app.inject({ method: "GET", url: "/v1/sessions", headers: { "x-api-key": created.plaintextKey } });
       expect(res.statusCode).toBe(200);
       await app.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("loads custom model from PI_MODELS_JSON_PATH and falls back to mock in test when auth preflight fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-http-server-custom-model-fallback-"));
+    const apiKeysFile = join(root, "keys.json");
+    const modelsFile = join(root, "models.json");
+
+    try {
+      await writeFile(
+        modelsFile,
+        JSON.stringify(
+          {
+            providers: {
+              customopenai: {
+                api: "openai",
+                baseUrl: "https://api.openai.com/v1",
+                apiKey: "",
+                models: [
+                  {
+                    id: "custom-gpt",
+                    name: "Custom GPT",
+                    reasoning: false,
+                    input: ["text"],
+                    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                    contextWindow: 128000,
+                    maxTokens: 8192,
+                  },
+                ],
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      const env = makeTestEnv(apiKeysFile, {
+        PI_ADAPTER_MODE: "sdk",
+        PI_PROVIDER: "customopenai",
+        PI_MODEL: "custom-gpt",
+        PI_MODELS_JSON_PATH: modelsFile,
+        IS_LOCAL_LLM: true,
+      });
+
+      const app = await buildApp({ env });
+      const created = await app.apiKeyStore.create("custom-model-fallback-test");
+      const res = await app.inject({ method: "GET", url: "/v1/sessions", headers: { "x-api-key": created.plaintextKey } });
+      expect(res.statusCode).toBe(200);
+      await app.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to next compatible candidate when PI_MODELS_JSON_PATH is invalid", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-http-server-models-env-invalid-fallback-"));
+    const apiKeysFile = join(root, "keys.json");
+    const envModelsPath = join(root, "invalid-models.json");
+    const projectSnapshot = await snapshotFile(projectModelsJsonPath);
+    const homeSnapshot = await snapshotFile(homeModelsJsonPath);
+
+    try {
+      await writeFile(envModelsPath, "{ invalid-json", "utf8");
+
+      await writeModelsJson(projectModelsJsonPath, {
+        providers: {
+          projectprovider: {
+            api: "openai",
+            baseUrl: "http://127.0.0.1:11434/v1",
+            apiKey: "project-key",
+            models: [
+              {
+                id: "project-model",
+                name: "Project Model",
+                reasoning: false,
+                input: ["text"],
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                contextWindow: 8192,
+                maxTokens: 2048,
+              },
+            ],
+          },
+        },
+      });
+
+      await writeModelsJson(homeModelsJsonPath, {
+        providers: {
+          homeprovider: {
+            api: "openai",
+            baseUrl: "http://127.0.0.1:11434/v1",
+            apiKey: "home-key",
+            models: [
+              {
+                id: "home-model",
+                name: "Home Model",
+                reasoning: false,
+                input: ["text"],
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                contextWindow: 8192,
+                maxTokens: 2048,
+              },
+            ],
+          },
+        },
+      });
+
+      const env = makeTestEnv(apiKeysFile, {
+        NODE_ENV: "production",
+        CORS_ORIGINS: "https://allowed.example",
+        PI_ADAPTER_MODE: "sdk",
+        PI_PROVIDER: "projectprovider",
+        PI_MODEL: "project-model",
+        PI_MODELS_JSON_PATH: envModelsPath,
+        IS_LOCAL_LLM: true,
+      });
+
+      const app = await buildApp({ env });
+      expect(app.piAdapter).toBeInstanceOf(SdkPiSessionAdapter);
+      await app.close();
+    } finally {
+      await restoreFile(projectModelsJsonPath, projectSnapshot);
+      await restoreFile(homeModelsJsonPath, homeSnapshot);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("uses project .pi models path when PI_MODELS_JSON_PATH is unset", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-http-server-models-project-path-"));
+    const apiKeysFile = join(root, "keys.json");
+    const projectSnapshot = await snapshotFile(projectModelsJsonPath);
+    const homeSnapshot = await snapshotFile(homeModelsJsonPath);
+
+    try {
+      await writeModelsJson(projectModelsJsonPath, {
+        providers: {
+          projectprovider: {
+            api: "openai",
+            baseUrl: "http://127.0.0.1:11434/v1",
+            apiKey: "project-key",
+            models: [
+              {
+                id: "project-model",
+                name: "Project Model",
+                reasoning: false,
+                input: ["text"],
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                contextWindow: 8192,
+                maxTokens: 2048,
+              },
+            ],
+          },
+        },
+      });
+
+      await writeModelsJson(homeModelsJsonPath, {
+        providers: {
+          homeprovider: {
+            api: "openai",
+            baseUrl: "http://127.0.0.1:11434/v1",
+            apiKey: "home-key",
+            models: [
+              {
+                id: "home-model",
+                name: "Home Model",
+                reasoning: false,
+                input: ["text"],
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                contextWindow: 8192,
+                maxTokens: 2048,
+              },
+            ],
+          },
+        },
+      });
+
+      const env = makeTestEnv(apiKeysFile, {
+        NODE_ENV: "production",
+        CORS_ORIGINS: "https://allowed.example",
+        PI_ADAPTER_MODE: "sdk",
+        PI_PROVIDER: "projectprovider",
+        PI_MODEL: "project-model",
+        IS_LOCAL_LLM: true,
+      });
+
+      const app = await buildApp({ env });
+      expect(app.piAdapter).toBeInstanceOf(SdkPiSessionAdapter);
+      await app.close();
+    } finally {
+      await restoreFile(projectModelsJsonPath, projectSnapshot);
+      await restoreFile(homeModelsJsonPath, homeSnapshot);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to home models path when project models.json is invalid", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-http-server-models-home-fallback-invalid-project-"));
+    const apiKeysFile = join(root, "keys.json");
+    const projectSnapshot = await snapshotFile(projectModelsJsonPath);
+    const homeSnapshot = await snapshotFile(homeModelsJsonPath);
+
+    try {
+      await mkdir(dirname(projectModelsJsonPath), { recursive: true });
+      await writeFile(projectModelsJsonPath, "{ invalid-project-json", "utf8");
+      await writeModelsJson(homeModelsJsonPath, {
+        providers: {
+          homeprovider: {
+            api: "openai",
+            baseUrl: "http://127.0.0.1:11434/v1",
+            apiKey: "home-key",
+            models: [
+              {
+                id: "home-model",
+                name: "Home Model",
+                reasoning: false,
+                input: ["text"],
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                contextWindow: 8192,
+                maxTokens: 2048,
+              },
+            ],
+          },
+        },
+      });
+
+      const env = makeTestEnv(apiKeysFile, {
+        NODE_ENV: "production",
+        CORS_ORIGINS: "https://allowed.example",
+        PI_ADAPTER_MODE: "sdk",
+        PI_PROVIDER: "homeprovider",
+        PI_MODEL: "home-model",
+        IS_LOCAL_LLM: true,
+      });
+
+      const app = await buildApp({ env });
+      expect(app.piAdapter).toBeInstanceOf(SdkPiSessionAdapter);
+      await app.close();
+    } finally {
+      await restoreFile(projectModelsJsonPath, projectSnapshot);
+      await restoreFile(homeModelsJsonPath, homeSnapshot);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("starts with SDK adapter in production for valid custom model preflight", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-http-server-prod-custom-model-success-"));
+    const apiKeysFile = join(root, "keys.json");
+    const modelsFile = join(root, "models.json");
+
+    try {
+      await writeFile(
+        modelsFile,
+        JSON.stringify(
+          {
+            providers: {
+              prodlocal: {
+                api: "openai",
+                baseUrl: "http://127.0.0.1:11434/v1",
+                apiKey: "local",
+                models: [
+                  {
+                    id: "prod-model",
+                    name: "Prod Local Model",
+                    reasoning: false,
+                    input: ["text"],
+                    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                    contextWindow: 8192,
+                    maxTokens: 2048,
+                  },
+                ],
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      const env = makeTestEnv(apiKeysFile, {
+        NODE_ENV: "production",
+        CORS_ORIGINS: "https://allowed.example",
+        PI_ADAPTER_MODE: "sdk",
+        PI_PROVIDER: "prodlocal",
+        PI_MODEL: "prod-model",
+        PI_MODELS_JSON_PATH: modelsFile,
+        IS_LOCAL_LLM: true,
+      });
+
+      const app = await buildApp({ env });
+      expect(app.piAdapter).toBeInstanceOf(SdkPiSessionAdapter);
+      await app.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores local models when IS_LOCAL_LLM=false and built-ins still work", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-http-server-ignore-local-models-"));
+    const apiKeysFile = join(root, "keys.json");
+    const modelsFile = join(root, "models.json");
+
+    try {
+      await writeFile(
+        modelsFile,
+        JSON.stringify(
+          {
+            providers: {
+              localonly: {
+                api: "openai",
+                baseUrl: "http://127.0.0.1:11434/v1",
+                apiKey: "local",
+                models: [
+                  {
+                    id: "local-model",
+                    name: "Local Model",
+                    reasoning: false,
+                    input: ["text"],
+                    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                    contextWindow: 8192,
+                    maxTokens: 2048,
+                  },
+                ],
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      const env = makeTestEnv(apiKeysFile, {
+        NODE_ENV: "production",
+        CORS_ORIGINS: "https://allowed.example",
+        PI_ADAPTER_MODE: "sdk",
+        PI_PROVIDER: "openai",
+        PI_MODEL: "gpt-5.4",
+        PI_API_KEY: "test-openai-key",
+        PI_MODELS_JSON_PATH: modelsFile,
+        IS_LOCAL_LLM: false,
+      });
+
+      const app = await buildApp({ env });
+      expect(app.piAdapter).toBeInstanceOf(SdkPiSessionAdapter);
+      await app.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("returns friendly provider/model not found error in production", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-http-server-prod-provider-model-not-found-"));
+    const apiKeysFile = join(root, "keys.json");
+
+    try {
+      const env = makeTestEnv(apiKeysFile, {
+        NODE_ENV: "production",
+        CORS_ORIGINS: "https://allowed.example",
+        PI_ADAPTER_MODE: "sdk",
+        PI_PROVIDER: "unknown-provider",
+        PI_MODEL: "unknown-model",
+      });
+
+      let thrown: unknown;
+      try {
+        await buildApp({ env });
+      } catch (error) {
+        thrown = error;
+      }
+
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).message).toMatch(/SDK preflight failed in production/);
+      expect((thrown as Error).message).toMatch(/unknown model/i);
+      expect((thrown as Error).message).toMatch(/unknown-provider\/unknown-model/i);
+      expect((thrown as Error).message).toMatch(/No models were found for provider/i);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

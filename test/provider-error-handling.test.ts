@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type WebSocket from "ws";
+import { getModel } from "@mariozechner/pi-ai";
+import { AuthStorage, ModelRegistry } from "@mariozechner/pi-coding-agent";
 import type { AgentSession } from "@mariozechner/pi-coding-agent";
 import { buildApp } from "../src/app.js";
 import type { AppEnv } from "../src/config/env.js";
@@ -25,6 +27,8 @@ function makeTestEnv(apiKeysFile: string): AppEnv {
     PI_ADAPTER_MODE: "mock",
     PI_PROVIDER: "openai",
     PI_MODEL: "gpt-5.4",
+    PI_MODELS_JSON_PATH: undefined,
+    IS_LOCAL_LLM: false,
     PI_CWD: process.cwd(),
     ALLOW_WS_QUERY_API_KEY: false,
     WS_MAX_PAYLOAD_BYTES: 65_536,
@@ -225,10 +229,16 @@ describe("provider error handling", () => {
   });
 
   it("sdk adapter rethrows provider failure and does not persist empty assistant message", async () => {
+    const authStorage = AuthStorage.inMemory();
+    const modelRegistry = ModelRegistry.inMemory(authStorage);
+    const model = getModel("openai", "gpt-5.4");
+    if (!model) throw new Error("Expected built-in model openai/gpt-5.4 to exist in test runtime");
+
     const adapter = new SdkPiSessionAdapter({
-      provider: "openai",
-      model: "gpt-5.4",
+      model,
       cwd: process.cwd(),
+      authStorage,
+      modelRegistry,
     });
 
     const sessionId = "sdk-test-session";

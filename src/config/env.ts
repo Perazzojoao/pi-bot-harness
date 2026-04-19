@@ -27,6 +27,8 @@ const EnvSchema = z.object({
   PI_PROVIDER: z.string().default("openai"),
   PI_MODEL: z.string().default("gpt-5.4"),
   PI_API_KEY: z.string().optional(),
+  PI_MODELS_JSON_PATH: z.string().optional(),
+  IS_LOCAL_LLM: booleanFromEnv.default(false),
   PI_CWD: z.string().default(process.cwd()),
   ALLOW_WS_QUERY_API_KEY: booleanFromEnv.default(false),
   WS_MAX_PAYLOAD_BYTES: z.coerce.number().int().positive().default(65_536),

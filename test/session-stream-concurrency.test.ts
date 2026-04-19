@@ -27,6 +27,8 @@ function makeTestEnv(apiKeysFile: string): AppEnv {
     PI_ADAPTER_MODE: "mock",
     PI_PROVIDER: "openai",
     PI_MODEL: "gpt-5.4",
+    PI_MODELS_JSON_PATH: undefined,
+    IS_LOCAL_LLM: false,
     PI_CWD: process.cwd(),
     ALLOW_WS_QUERY_API_KEY: false,
     WS_MAX_PAYLOAD_BYTES: 65_536,
