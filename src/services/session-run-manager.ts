@@ -3,10 +3,10 @@ import type { MessageRecord } from "../types/api.js";
 import { randomId } from "../utils/crypto.js";
 import type { PiSessionAdapter, PiStreamEvent } from "./pi/types.js";
 
-export interface SessionRunEvent extends PiStreamEvent {
+export type SessionRunEvent = PiStreamEvent & {
   sessionId: string;
   runId: string;
-}
+};
 
 interface ActiveRun {
   runId: string;
@@ -115,6 +115,10 @@ export class SessionRunManager {
 
       const afterMessages = await this.piAdapter.listMessages(input.sessionId);
       const createdMessages = afterMessages.filter((message) => !beforeIds.has(message.id));
+      const responseMessages =
+        input.source === "http"
+          ? createdMessages.filter((message) => message.role === "user" || message.role === "assistant")
+          : createdMessages;
 
       this.logger.info(
         {
@@ -129,7 +133,7 @@ export class SessionRunManager {
 
       return {
         runId,
-        messages: createdMessages,
+        messages: responseMessages,
       };
     } catch (error) {
       if (!streamErrorSent) {

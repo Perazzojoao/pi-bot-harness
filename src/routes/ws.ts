@@ -145,6 +145,14 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
             return;
           }
 
+          if (!app.appEnv.THINKING_ENABLED && (event.type === "thinking_start" || event.type === "thinking_delta" || event.type === "thinking_end")) {
+            return;
+          }
+
+          if (!app.appEnv.TOOL_CALL_ENABLED && (event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end")) {
+            return;
+          }
+
           socketSend(socket, {
             type: event.type,
             data: event.data,
@@ -196,49 +204,54 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
             return;
           }
 
-          void app.sessionRunManager
-            .executeMessage({
-              sessionId,
-              ownerApiKeyId: apiKey.id,
-              role: input.data.payload.role,
-              content: input.data.payload.content,
-              source: "ws",
-            })
-            .catch((error) => {
-              const message = (error as Error).message;
+          if (input.data.type === "message") {
+            const { role, content } = input.data.payload;
 
-              if (error instanceof SessionBusyError) {
-                sendWsError(
-                  socket,
-                  {
-                    code: "SESSION_BUSY",
-                    message: "Session is already processing another run",
-                    details: {
-                      sessionId: error.sessionId,
-                      runId: error.runId,
-                    },
-                  },
-                  { sessionId, runId: error.runId },
-                );
+            void app.piAdapter.getSession(sessionId).then((currentSession) => {
+              if (!currentSession || currentSession.ownerApiKeyId !== apiKey.id) {
+                sendWsError(socket, { code: "NOT_FOUND", message: "Session not found" }, { sessionId });
                 return;
               }
 
-              if (message.toLowerCase().includes("session ended")) {
+              if (currentSession.status === "ended") {
                 sendWsError(socket, { code: "SESSION_ENDED", message: "Session has been ended and cannot accept new messages" }, { sessionId });
                 return;
               }
 
-              const mapped = normalizeProviderError(error);
-              sendWsError(
-                socket,
-                {
-                  code: mapped.code,
-                  message: mapped.message,
-                  ...(mapped.details ? { details: mapped.details } : {}),
-                },
-                { sessionId },
-              );
+              void app.sessionRunManager
+                .executeMessage({
+                  sessionId,
+                  ownerApiKeyId: apiKey.id,
+                  role,
+                  content,
+                  source: "ws",
+                })
+                .catch((error) => {
+                  if (error instanceof SessionBusyError) {
+                    sendWsError(
+                      socket,
+                      {
+                        code: "SESSION_BUSY",
+                        message: "Session is already processing another run",
+                        details: {
+                          sessionId: error.sessionId,
+                          runId: error.runId,
+                        },
+                      },
+                      { sessionId, runId: error.runId },
+                    );
+                    return;
+                  }
+
+                  if ((error as Error).message.toLowerCase().includes("session ended")) {
+                    sendWsError(socket, { code: "SESSION_ENDED", message: "Session has been ended and cannot accept new messages" }, { sessionId });
+                    return;
+                  }
+
+                  request.log.warn({ err: error, sessionId }, "ws-run-execute-failed; awaiting run-bus error event");
+                });
             });
+          }
         });
       });
     },

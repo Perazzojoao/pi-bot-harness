@@ -34,6 +34,8 @@ function makeTestEnv(apiKeysFile: string, overrides: Partial<AppEnv> = {}): AppE
     WS_MAX_CONNECTIONS_PER_IP: 20,
     WS_IDLE_TIMEOUT_MS: 60_000,
     WS_HEARTBEAT_INTERVAL_MS: 15_000,
+    THINKING_ENABLED: true,
+    TOOL_CALL_ENABLED: true,
     DOCS_INDEX_PREFIX: "",
     DOCS_SERVER_URL: undefined,
     ...overrides,

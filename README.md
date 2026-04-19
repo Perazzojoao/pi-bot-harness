@@ -23,6 +23,8 @@ Servidor HTTP/WebSocket em Fastify + TypeScript para expor uso do agente Pi com 
 
 - `SESSION_PERSISTENCE_BACKEND=local`
 - `SESSIONS_DATA_DIR=./data/sessions`
+- `THINKING_ENABLED=true` (default)
+- `TOOL_CALL_ENABLED=true` (default)
 
 Arquivos persistidos no backend local:
 
@@ -123,9 +125,23 @@ Eventos servidor -> cliente:
 {"type":"ready","sessionId":"..."}
 {"type":"status","data":"streaming"}
 {"type":"delta","data":"..."}
+{"type":"thinking_start","data":"0"}
+{"type":"thinking_delta","data":"..."}
+{"type":"thinking_end","data":"0"}
+{"type":"toolcall_start","data":"{\"contentIndex\":1,\"id\":\"tc-1\",\"name\":\"search_docs\"}"}
+{"type":"toolcall_delta","data":"{\"query\":\"pi-ai\""}
+{"type":"toolcall_end","data":"{\"contentIndex\":1,\"id\":\"tc-1\",\"name\":\"search_docs\",\"arguments\":{\"query\":\"pi-ai\"}}"}
 {"type":"done","data":"..."}
 {"type":"error","error":{"code":"PROVIDER_RATE_LIMIT","message":"Provider rate limit exceeded. Try again shortly.","details":{"status":429}},"sessionId":"...","runId":"..."}
 ```
+
+Notas de comportamento:
+- WS mantém compatibilidade com `delta`/`done`/`error`/`status` e adiciona eventos de `thinking_*` e `toolcall_*`.
+- Feature flags:
+  - `THINKING_ENABLED=true|false` controla emissão WS de `thinking_*` e persistência de mensagens `role: "reasoning"`.
+  - `TOOL_CALL_ENABLED=true|false` controla emissão WS de `toolcall_*` e persistência de mensagens `role: "tool_call"`.
+- HTTP `POST /v1/sessions/:sessionId/messages` continua retornando apenas mensagens finais de `user` + `assistant`.
+- Itens de raciocínio (`role: "reasoning"`) e tool call (`role: "tool_call"`) são persistidos no histórico da sessão (inclusive backend JSON local), respeitando as feature flags.
 
 ## Erros esperados (HTTP/WS)
 

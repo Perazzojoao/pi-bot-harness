@@ -9,12 +9,15 @@ export interface SessionRecord {
   metadata?: Record<string, unknown>;
 }
 
+export type MessageRole = "user" | "assistant" | "system" | "reasoning" | "tool_call";
+
 export interface MessageRecord {
   id: string;
   sessionId: string;
-  role: "user" | "assistant" | "system";
+  role: MessageRole;
   content: string;
   createdAt: string;
+  metadata?: Record<string, unknown>;
 }
 
 export interface ApiErrorResponse {

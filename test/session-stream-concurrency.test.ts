@@ -13,7 +13,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function makeTestEnv(apiKeysFile: string): AppEnv {
+function makeTestEnv(apiKeysFile: string, overrides: Partial<AppEnv> = {}): AppEnv {
   return {
     NODE_ENV: "test",
     HOST: "127.0.0.1",
@@ -38,8 +38,11 @@ function makeTestEnv(apiKeysFile: string): AppEnv {
     WS_MAX_CONNECTIONS_PER_IP: 20,
     WS_IDLE_TIMEOUT_MS: 60_000,
     WS_HEARTBEAT_INTERVAL_MS: 15_000,
+    THINKING_ENABLED: true,
+    TOOL_CALL_ENABLED: true,
     DOCS_INDEX_PREFIX: "",
     DOCS_SERVER_URL: undefined,
+    ...overrides,
   };
 }
 
@@ -122,6 +125,51 @@ class DelayedStreamAdapter implements PiSessionAdapter {
     await sleep(80);
     input.onEvent({ type: "status", data: "streaming" });
     await sleep(80);
+    input.onEvent({ type: "thinking_start", data: "0" });
+    await sleep(30);
+    input.onEvent({ type: "thinking_delta", data: "considering options..." });
+    await sleep(30);
+    input.onEvent({ type: "thinking_end", data: "0" });
+    await sleep(30);
+
+    const reasoning: MessageRecord = {
+      id: `r-${Date.now()}`,
+      sessionId: input.sessionId,
+      role: "reasoning",
+      content: "considering options...",
+      createdAt: new Date().toISOString(),
+      metadata: {
+        streamEventType: "thinking",
+        contentIndex: 0,
+      },
+    };
+    entry.messages.push(reasoning);
+
+    input.onEvent({ type: "toolcall_start", data: JSON.stringify({ contentIndex: 1, id: "tc-1", name: "search_docs" }) });
+    await sleep(30);
+    input.onEvent({ type: "toolcall_delta", data: '{"query":"pi-ai"' });
+    await sleep(30);
+    input.onEvent({
+      type: "toolcall_end",
+      data: JSON.stringify({ contentIndex: 1, id: "tc-1", name: "search_docs", arguments: { query: "pi-ai" } }),
+    });
+    await sleep(80);
+
+    const toolCall: MessageRecord = {
+      id: `t-${Date.now()}`,
+      sessionId: input.sessionId,
+      role: "tool_call",
+      content: JSON.stringify({ id: "tc-1", name: "search_docs", arguments: { query: "pi-ai" } }),
+      createdAt: new Date().toISOString(),
+      metadata: {
+        streamEventType: "toolcall",
+        contentIndex: 1,
+        toolCallId: "tc-1",
+        toolName: "search_docs",
+      },
+    };
+    entry.messages.push(toolCall);
+
     input.onEvent({ type: "delta", data: "chunk-1" });
     await sleep(80);
     input.onEvent({ type: "delta", data: "chunk-2" });
@@ -158,10 +206,10 @@ class DelayedStreamAdapter implements PiSessionAdapter {
   }
 }
 
-async function createFixture() {
+async function createFixture(envOverrides: Partial<AppEnv> = {}) {
   const root = await mkdtemp(join(tmpdir(), "pi-http-server-stream-test-"));
   const apiKeysFile = join(root, "keys.json");
-  const env = makeTestEnv(apiKeysFile);
+  const env = makeTestEnv(apiKeysFile, envOverrides);
   const apiKeyStore = new ApiKeyStore(apiKeysFile);
   const piAdapter = new DelayedStreamAdapter();
   const app = await buildApp({ env, apiKeyStore, piAdapter });
@@ -264,7 +312,74 @@ describe("session run streaming orchestration", () => {
       const postResponse = await postPromise;
       expect(postResponse.statusCode).toBe(201);
       expect(events.some((event) => event.type === "delta")).toBe(true);
+      expect(events.some((event) => event.type === "thinking_start")).toBe(true);
+      expect(events.some((event) => event.type === "thinking_delta")).toBe(true);
+      expect(events.some((event) => event.type === "thinking_end")).toBe(true);
+      expect(events.some((event) => event.type === "toolcall_start")).toBe(true);
+      expect(events.some((event) => event.type === "toolcall_delta")).toBe(true);
+      expect(events.some((event) => event.type === "toolcall_end")).toBe(true);
       expect(events.some((event) => event.type === "done")).toBe(true);
+
+      const responseMessages = postResponse.json().data as MessageRecord[];
+      expect(responseMessages.map((message) => message.role)).toEqual(["user", "assistant"]);
+
+      const listedMessagesResponse = await fixture.app.inject({
+        method: "GET",
+        url: `/v1/sessions/${sessionId}/messages`,
+        headers: { "x-api-key": key.plaintextKey },
+      });
+      expect(listedMessagesResponse.statusCode).toBe(200);
+      const listedMessages = listedMessagesResponse.json().data as MessageRecord[];
+      expect(listedMessages.some((message) => message.role === "reasoning")).toBe(true);
+      expect(listedMessages.some((message) => message.role === "tool_call")).toBe(true);
+    } finally {
+      socket?.close();
+      await fixture.cleanup();
+    }
+  });
+
+  it("does not emit thinking/toolcall WS events when flags are disabled", async () => {
+    const fixture = await createFixture({ THINKING_ENABLED: false, TOOL_CALL_ENABLED: false });
+    let socket: WebSocket | undefined;
+
+    try {
+      const key = await fixture.apiKeyStore.create("tenant-a");
+      const createSessionRes = await fixture.app.inject({
+        method: "POST",
+        url: "/v1/sessions",
+        headers: { "x-api-key": key.plaintextKey, "content-type": "application/json" },
+        payload: {},
+      });
+      const sessionId = createSessionRes.json().data.id as string;
+
+      const postPromise = fixture.app.inject({
+        method: "POST",
+        url: `/v1/sessions/${sessionId}/messages`,
+        headers: { "x-api-key": key.plaintextKey, "content-type": "application/json" },
+        payload: { role: "user", content: "stream this" },
+      });
+
+      await fixture.piAdapter.runStartedBySession.get(sessionId)?.promise;
+
+      const ws = await fixture.app.injectWS(`/v1/ws/sessions/${sessionId}`, {
+        headers: { "x-api-key": key.plaintextKey },
+      });
+      socket = ws;
+
+      const events: Array<{ type: string }> = [];
+      ws.on("message", (raw) => {
+        events.push(JSON.parse(raw.toString("utf8")) as { type: string });
+      });
+
+      fixture.piAdapter.runContinueBySession.get(sessionId)?.resolve();
+
+      await postPromise;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      expect(events.some((event) => event.type === "delta")).toBe(true);
+      expect(events.some((event) => event.type === "done")).toBe(true);
+      expect(events.some((event) => event.type.startsWith("thinking_"))).toBe(false);
+      expect(events.some((event) => event.type.startsWith("toolcall_"))).toBe(false);
     } finally {
       socket?.close();
       await fixture.cleanup();

@@ -23,6 +23,8 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
       authStorage: AuthStorage;
       modelRegistry: ModelRegistry;
       persistence: SessionPersistence;
+      thinkingEnabled: boolean;
+      toolCallEnabled: boolean;
       logger?: FastifyBaseLogger;
     },
   ) {}
@@ -136,6 +138,9 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
     const abortController = new AbortController();
     entry.abortController = abortController;
 
+    const thinkingBlocks = new Map<number, string>();
+    const toolCallBlocks = new Map<number, { id?: string; name?: string; argumentsText: string; arguments?: unknown }>();
+
     let completeText = "";
     let deltaCount = 0;
     let lastEventType: string | undefined;
@@ -143,14 +148,90 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
 
     const unsubscribe = entry.agent.subscribe((event) => {
       lastEventType = event.type;
-      if (event.type === "message_update") {
-        lastAssistantEventType = event.assistantMessageEvent.type;
-      }
+      if (event.type !== "message_update") return;
 
-      if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-        deltaCount += 1;
-        completeText += event.assistantMessageEvent.delta;
-        input.onEvent({ type: "delta", data: event.assistantMessageEvent.delta });
+      const assistantEvent = event.assistantMessageEvent as {
+        type: string;
+        contentIndex?: number;
+        delta?: string;
+        toolCall?: { id?: string; name?: string; arguments?: unknown };
+        partial?: { content?: Array<{ type?: string; id?: string; name?: string; arguments?: unknown }> };
+      };
+
+      lastAssistantEventType = assistantEvent.type;
+      const contentIndex = typeof assistantEvent.contentIndex === "number" ? assistantEvent.contentIndex : 0;
+
+      switch (assistantEvent.type) {
+        case "text_delta": {
+          const delta = typeof assistantEvent.delta === "string" ? assistantEvent.delta : "";
+          if (!delta) return;
+          deltaCount += 1;
+          completeText += delta;
+          input.onEvent({ type: "delta", data: delta });
+          return;
+        }
+        case "thinking_start": {
+          if (!this.config.thinkingEnabled) return;
+          input.onEvent({ type: "thinking_start", data: "" });
+          return;
+        }
+        case "thinking_delta": {
+          if (!this.config.thinkingEnabled) return;
+          const delta = typeof assistantEvent.delta === "string" ? assistantEvent.delta : "";
+          if (!delta) return;
+          thinkingBlocks.set(contentIndex, `${thinkingBlocks.get(contentIndex) ?? ""}${delta}`);
+          input.onEvent({ type: "thinking_delta", data: delta });
+          return;
+        }
+        case "thinking_end": {
+          if (!this.config.thinkingEnabled) return;
+          input.onEvent({ type: "thinking_end", data: "" });
+          return;
+        }
+        case "toolcall_start": {
+          if (!this.config.toolCallEnabled) return;
+          const current = toolCallBlocks.get(contentIndex) ?? { argumentsText: "" };
+          const partialBlock = assistantEvent.partial?.content?.[contentIndex];
+          if (partialBlock?.name) current.name = partialBlock.name;
+          if (partialBlock?.id) current.id = partialBlock.id;
+          toolCallBlocks.set(contentIndex, current);
+          input.onEvent({
+            type: "toolcall_start",
+            data: JSON.stringify({ contentIndex, id: current.id, name: current.name }),
+          });
+          return;
+        }
+        case "toolcall_delta": {
+          if (!this.config.toolCallEnabled) return;
+          const current = toolCallBlocks.get(contentIndex) ?? { argumentsText: "" };
+          const partialBlock = assistantEvent.partial?.content?.[contentIndex];
+          const delta = typeof assistantEvent.delta === "string" ? assistantEvent.delta : "";
+          if (partialBlock?.name) current.name = partialBlock.name;
+          if (partialBlock?.id) current.id = partialBlock.id;
+          if (partialBlock && partialBlock.arguments !== undefined) current.arguments = partialBlock.arguments;
+          if (delta) current.argumentsText += delta;
+          toolCallBlocks.set(contentIndex, current);
+          input.onEvent({ type: "toolcall_delta", data: delta });
+          return;
+        }
+        case "toolcall_end": {
+          if (!this.config.toolCallEnabled) return;
+          const current = toolCallBlocks.get(contentIndex) ?? { argumentsText: "" };
+          if (assistantEvent.toolCall?.id) current.id = assistantEvent.toolCall.id;
+          if (assistantEvent.toolCall?.name) current.name = assistantEvent.toolCall.name;
+          if (assistantEvent.toolCall?.arguments !== undefined) current.arguments = assistantEvent.toolCall.arguments;
+          toolCallBlocks.set(contentIndex, current);
+          input.onEvent({
+            type: "toolcall_end",
+            data: JSON.stringify({
+              contentIndex,
+              id: current.id,
+              name: current.name,
+              arguments: current.arguments,
+            }),
+          });
+          return;
+        }
       }
     });
 
@@ -168,8 +249,53 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
         throw new Error(this.buildEmptyAssistantError({ deltaCount, lastEventType, lastAssistantEventType }));
       }
 
+      const reasoningMessages = this.config.thinkingEnabled
+        ? [...thinkingBlocks.entries()]
+        .sort(([left], [right]) => left - right)
+        .map(([contentIndex, content]) => ({ contentIndex, content: content.trim() }))
+        .filter((entryItem) => entryItem.content.length > 0)
+        .map((entryItem) =>
+          this.createMessage(input.sessionId, "reasoning", entryItem.content, {
+            contentIndex: entryItem.contentIndex,
+            streamEventType: "thinking",
+          }),
+        )
+        : [];
+
+      const toolCallMessages = this.config.toolCallEnabled
+        ? [...toolCallBlocks.entries()]
+          .sort(([left], [right]) => left - right)
+          .map(([contentIndex, item]) => ({
+            contentIndex,
+            item,
+          }))
+          .filter(({ item }) => !!item.name || item.argumentsText.trim().length > 0 || item.arguments !== undefined)
+          .map(({ contentIndex, item }) =>
+            this.createMessage(
+              input.sessionId,
+              "tool_call",
+              JSON.stringify(
+                {
+                  id: item.id,
+                  name: item.name,
+                  arguments: item.arguments ?? item.argumentsText,
+                },
+                null,
+                2,
+              ),
+              {
+                contentIndex,
+                streamEventType: "toolcall",
+                ...(item.id ? { toolCallId: item.id } : {}),
+                ...(item.name ? { toolName: item.name } : {}),
+              },
+            ),
+          )
+        : [];
+
       const assistant = this.createMessage(input.sessionId, "assistant", assistantContent);
-      await this.config.persistence.appendMessages(input.sessionId, [assistant]);
+      const messagesToPersist = [...reasoningMessages, ...toolCallMessages, assistant];
+      await this.config.persistence.appendMessages(input.sessionId, messagesToPersist);
       await this.touchSession(input.sessionId, "idle");
       input.onEvent({ type: "done", data: assistant.id });
     } catch (error) {
@@ -257,13 +383,19 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
     );
   }
 
-  private createMessage(sessionId: string, role: MessageRecord["role"], content: string): MessageRecord {
+  private createMessage(
+    sessionId: string,
+    role: MessageRecord["role"],
+    content: string,
+    metadata?: Record<string, unknown>,
+  ): MessageRecord {
     return {
       id: randomId(8),
       sessionId,
       role,
       content,
       createdAt: nowIso(),
+      ...(metadata ? { metadata } : {}),
     };
   }
 }

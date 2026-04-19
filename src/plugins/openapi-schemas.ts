@@ -25,9 +25,14 @@ export const messageSchema = {
   properties: {
     id: { type: "string", examples: ["m1a2b3"] },
     sessionId: { type: "string", examples: ["a1b2c3d4"] },
-    role: { type: "string", enum: ["user", "assistant", "system"], examples: ["user"] },
+    role: { type: "string", enum: ["user", "assistant", "system", "reasoning", "tool_call"], examples: ["user"] },
     content: { type: "string", examples: ["Explique o plano em 3 passos."] },
     createdAt: { type: "string", format: "date-time", examples: ["2026-04-18T16:10:30.000Z"] },
+    metadata: {
+      type: "object",
+      additionalProperties: true,
+      examples: [{ streamEventType: "thinking", contentIndex: 0 }],
+    },
   },
 } as const;
 

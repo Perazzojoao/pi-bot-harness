@@ -24,6 +24,12 @@ Server -> Client events (JSON):
 - {"type":"ready","sessionId":"..."}
 - {"type":"status","data":"streaming|aborted|idle|ended"}
 - {"type":"delta","data":"partial chunk"}
+- {"type":"thinking_start","data":"<contentIndex>"}
+- {"type":"thinking_delta","data":"partial reasoning chunk"}
+- {"type":"thinking_end","data":"<contentIndex>"}
+- {"type":"toolcall_start","data":"{\"contentIndex\":0,\"id\":\"...\",\"name\":\"...\"}"}
+- {"type":"toolcall_delta","data":"partial tool arguments json"}
+- {"type":"toolcall_end","data":"{\"contentIndex\":0,\"id\":\"...\",\"name\":\"...\",\"arguments\":{}}"}
 - {"type":"done","data":"completed"}
 - {"type":"error","error":{"code":"...","message":"..."}}
 - heartbeat ping/pong events`,
