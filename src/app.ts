@@ -12,12 +12,15 @@ import { websocketRoutes } from "./routes/ws.js";
 import { ApiKeyStore } from "./services/api-key-store.js";
 import { createPiAdapter } from "./services/pi/factory.js";
 import type { PiSessionAdapter } from "./services/pi/types.js";
+import { createSessionPersistence } from "./services/session-persistence/factory.js";
+import type { SessionPersistence } from "./services/session-persistence/types.js";
 import { SessionRunManager } from "./services/session-run-manager.js";
 
 interface BuildAppOptions {
   env?: AppEnv;
   apiKeyStore?: ApiKeyStore;
   piAdapter?: PiSessionAdapter;
+  sessionPersistence?: SessionPersistence;
 }
 
 const PUBLIC_PATHS = ["/health"];
@@ -29,6 +32,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   const apiKeysFilePath = resolveAppPath(env.API_KEYS_FILE);
+  const sessionsDataDir = resolveAppPath(env.SESSIONS_DATA_DIR);
 
   const app = Fastify({
     logger: {
@@ -43,7 +47,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.decorate("appEnv", env);
   app.decorate("apiKeyStore", options.apiKeyStore ?? new ApiKeyStore(apiKeysFilePath));
 
-  const piAdapter = options.piAdapter ?? (await createPiAdapter(env, app.log));
+  const sessionPersistence = options.sessionPersistence ?? createSessionPersistence({ ...env, SESSIONS_DATA_DIR: sessionsDataDir }, app.log);
+  app.decorate("sessionPersistence", sessionPersistence);
+
+  const piAdapter = options.piAdapter ?? (await createPiAdapter({ ...env, SESSIONS_DATA_DIR: sessionsDataDir }, app.log, sessionPersistence));
   app.decorate("piAdapter", piAdapter);
   app.decorate("sessionRunManager", new SessionRunManager(piAdapter, app.log));
 

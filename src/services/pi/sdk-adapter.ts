@@ -5,17 +5,16 @@ import type { FastifyBaseLogger } from "fastify";
 import type { MessageRecord, SessionRecord } from "../../types/api.js";
 import { randomId } from "../../utils/crypto.js";
 import { nowIso } from "../../utils/time.js";
+import type { SessionPersistence } from "../session-persistence/types.js";
 import type { PiSessionAdapter, PiStreamEvent } from "./types.js";
 
 type RuntimeSession = {
-  session: SessionRecord;
   agent: AgentSession;
-  messages: MessageRecord[];
   abortController?: AbortController;
 };
 
 export class SdkPiSessionAdapter implements PiSessionAdapter {
-  private readonly sessions = new Map<string, RuntimeSession>();
+  private readonly runtimeSessions = new Map<string, RuntimeSession>();
 
   constructor(
     private readonly config: {
@@ -23,6 +22,7 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
       cwd: string;
       authStorage: AuthStorage;
       modelRegistry: ModelRegistry;
+      persistence: SessionPersistence;
       logger?: FastifyBaseLogger;
     },
   ) {}
@@ -47,7 +47,8 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
       ...(input.metadata ? { metadata: input.metadata } : {}),
     };
 
-    this.sessions.set(record.id, { session: record, agent: session, messages: [] });
+    await this.config.persistence.createSession(record);
+    this.runtimeSessions.set(record.id, { agent: session });
     this.config.logger?.info(
       {
         sessionId: record.id,
@@ -62,26 +63,26 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
   }
 
   async listSessions(ownerApiKeyId: string): Promise<SessionRecord[]> {
-    return [...this.sessions.values()]
-      .map((entry) => entry.session)
-      .filter((session) => session.ownerApiKeyId === ownerApiKeyId);
+    return this.config.persistence.listSessions(ownerApiKeyId);
   }
 
   async getSession(sessionId: string): Promise<SessionRecord | undefined> {
-    return this.sessions.get(sessionId)?.session;
+    return this.config.persistence.getSession(sessionId);
   }
 
   async listMessages(sessionId: string): Promise<MessageRecord[]> {
-    return this.sessions.get(sessionId)?.messages ?? [];
+    return this.config.persistence.listMessages(sessionId);
   }
 
   async sendMessage(input: { sessionId: string; role: "user" | "system"; content: string }): Promise<MessageRecord[]> {
-    const entry = this.getOrThrow(input.sessionId);
-    if (entry.session.status === "ended") throw new Error("Session ended");
+    const session = await this.getSessionOrThrow(input.sessionId);
+    if (session.status === "ended") throw new Error("Session ended");
 
+    const entry = await this.getOrCreateRuntimeSession(input.sessionId);
     const out: MessageRecord[] = [];
 
-    const user = this.pushMessage(entry, input.role, input.content);
+    const user = this.createMessage(input.sessionId, input.role, input.content);
+    await this.config.persistence.appendMessages(input.sessionId, [user]);
     out.push(user);
 
     let deltaCount = 0;
@@ -109,10 +110,11 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
       throw new Error(this.buildEmptyAssistantError({ deltaCount, lastEventType, lastAssistantEventType }));
     }
 
-    const assistant = this.pushMessage(entry, "assistant", assistantText);
+    const assistant = this.createMessage(input.sessionId, "assistant", assistantText);
+    await this.config.persistence.appendMessages(input.sessionId, [assistant]);
     out.push(assistant);
 
-    this.touchSession(entry, "idle");
+    await this.touchSession(input.sessionId, "idle");
     return out;
   }
 
@@ -122,11 +124,14 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
     content: string;
     onEvent: (event: PiStreamEvent) => void;
   }): Promise<void> {
-    const entry = this.getOrThrow(input.sessionId);
-    if (entry.session.status === "ended") throw new Error("Session ended");
+    const session = await this.getSessionOrThrow(input.sessionId);
+    if (session.status === "ended") throw new Error("Session ended");
 
-    this.pushMessage(entry, input.role, input.content);
-    this.touchSession(entry, "streaming");
+    const entry = await this.getOrCreateRuntimeSession(input.sessionId);
+
+    const user = this.createMessage(input.sessionId, input.role, input.content);
+    await this.config.persistence.appendMessages(input.sessionId, [user]);
+    await this.touchSession(input.sessionId, "streaming");
 
     const abortController = new AbortController();
     entry.abortController = abortController;
@@ -152,7 +157,7 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
     try {
       if (abortController.signal.aborted) {
         input.onEvent({ type: "error", data: "aborted" });
-        this.touchSession(entry, "aborted");
+        await this.touchSession(input.sessionId, "aborted");
         return;
       }
 
@@ -163,11 +168,12 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
         throw new Error(this.buildEmptyAssistantError({ deltaCount, lastEventType, lastAssistantEventType }));
       }
 
-      const assistant = this.pushMessage(entry, "assistant", assistantContent);
-      this.touchSession(entry, "idle");
+      const assistant = this.createMessage(input.sessionId, "assistant", assistantContent);
+      await this.config.persistence.appendMessages(input.sessionId, [assistant]);
+      await this.touchSession(input.sessionId, "idle");
       input.onEvent({ type: "done", data: assistant.id });
     } catch (error) {
-      this.touchSession(entry, "aborted");
+      await this.touchSession(input.sessionId, "aborted");
       input.onEvent({ type: "error", data: (error as Error).message || "Provider request failed" });
       throw error;
     } finally {
@@ -177,34 +183,65 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
   }
 
   async abortSession(sessionId: string, reason?: string): Promise<SessionRecord | undefined> {
-    const entry = this.sessions.get(sessionId);
-    if (!entry) return undefined;
-    if (entry.session.status === "ended") return entry.session;
+    const session = await this.config.persistence.getSession(sessionId);
+    if (!session) return undefined;
+    if (session.status === "ended") return session;
 
-    entry.abortController?.abort(reason);
-    await entry.agent.abort();
-    this.touchSession(entry, "aborted");
-    return entry.session;
+    const entry = this.runtimeSessions.get(sessionId);
+    if (entry) {
+      entry.abortController?.abort(reason);
+      await entry.agent.abort();
+    }
+
+    return this.touchSession(sessionId, "aborted");
   }
 
   async endSession(sessionId: string): Promise<SessionRecord | undefined> {
-    const entry = this.sessions.get(sessionId);
-    if (!entry) return undefined;
+    const session = await this.config.persistence.getSession(sessionId);
+    if (!session) return undefined;
 
-    entry.agent.dispose();
-    this.touchSession(entry, "ended");
-    return entry.session;
+    const entry = this.runtimeSessions.get(sessionId);
+    if (entry) {
+      entry.agent.dispose();
+      this.runtimeSessions.delete(sessionId);
+    }
+
+    return this.touchSession(sessionId, "ended");
   }
 
-  private getOrThrow(sessionId: string): RuntimeSession {
-    const entry = this.sessions.get(sessionId);
-    if (!entry) throw new Error("Session not found");
-    return entry;
+  private async getOrCreateRuntimeSession(sessionId: string): Promise<RuntimeSession> {
+    const existing = this.runtimeSessions.get(sessionId);
+    if (existing) return existing;
+
+    const { session: agent } = await createAgentSession({
+      model: this.config.model,
+      cwd: this.config.cwd,
+      authStorage: this.config.authStorage,
+      modelRegistry: this.config.modelRegistry,
+      sessionManager: SessionManager.inMemory(this.config.cwd),
+      settingsManager: SettingsManager.inMemory(),
+    });
+
+    const runtime: RuntimeSession = { agent };
+    this.runtimeSessions.set(sessionId, runtime);
+    return runtime;
   }
 
-  private touchSession(entry: RuntimeSession, status: SessionRecord["status"]): void {
-    entry.session.status = status;
-    entry.session.updatedAt = nowIso();
+  private async getSessionOrThrow(sessionId: string): Promise<SessionRecord> {
+    const session = await this.config.persistence.getSession(sessionId);
+    if (!session) throw new Error("Session not found");
+    return session;
+  }
+
+  private async touchSession(sessionId: string, status: SessionRecord["status"]): Promise<SessionRecord> {
+    const session = await this.getSessionOrThrow(sessionId);
+    const updated: SessionRecord = {
+      ...session,
+      status,
+      updatedAt: nowIso(),
+    };
+    await this.config.persistence.updateSession(updated);
+    return updated;
   }
 
   private buildEmptyAssistantError(input: {
@@ -220,16 +257,14 @@ export class SdkPiSessionAdapter implements PiSessionAdapter {
     );
   }
 
-  private pushMessage(entry: RuntimeSession, role: MessageRecord["role"], content: string): MessageRecord {
-    const message: MessageRecord = {
+  private createMessage(sessionId: string, role: MessageRecord["role"], content: string): MessageRecord {
+    return {
       id: randomId(8),
-      sessionId: entry.session.id,
+      sessionId,
       role,
       content,
       createdAt: nowIso(),
     };
-    entry.messages.push(message);
-    return message;
   }
 }
 

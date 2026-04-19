@@ -19,6 +19,17 @@ Servidor HTTP/WebSocket em Fastify + TypeScript para expor uso do agente Pi com 
 - Adapter Pi desacoplado com implementação `sdk` + fallback controlado
 - Testes de regressão para autenticação, tenant isolation, encerramento de sessão, CORS e concorrência no key store
 
+## Configuração de ambiente importante
+
+- `SESSION_PERSISTENCE_BACKEND=local`
+- `SESSIONS_DATA_DIR=./data/sessions`
+
+Arquivos persistidos no backend local:
+
+- `index.json` com metadados de sessões
+- `<sessionId>.json` com sessão + mensagens
+- `.lock` para exclusão mútua entre processos
+
 ## Instalação
 
 ```bash
@@ -161,6 +172,7 @@ WS (`/v1/ws/sessions/:sessionId`):
 - WS com limites de conexão por API key e IP
 - WS com `maxPayload`, idle timeout e heartbeat
 - API key store com serialização de operações + escrita atômica (`tmp + rename`)
+- Persistência de sessões/mensagens em JSON local (`data/sessions`) com index (`index.json`), lock de arquivo e escrita atômica
 
 ## Adapter Pi (SDK + fallback)
 

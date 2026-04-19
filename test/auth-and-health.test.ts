@@ -7,6 +7,7 @@ import { loadEnv, resolveAppPath, type AppEnv } from "../src/config/env.js";
 import { ApiKeyStore } from "../src/services/api-key-store.js";
 import { MockPiSessionAdapter } from "../src/services/pi/mock-adapter.js";
 import { SdkPiSessionAdapter } from "../src/services/pi/sdk-adapter.js";
+import { InMemorySessionPersistence } from "../src/services/session-persistence/in-memory-backend.js";
 
 function makeTestEnv(apiKeysFile: string, overrides: Partial<AppEnv> = {}): AppEnv {
   return {
@@ -27,6 +28,8 @@ function makeTestEnv(apiKeysFile: string, overrides: Partial<AppEnv> = {}): AppE
     PI_CWD: process.cwd(),
     ALLOW_WS_QUERY_API_KEY: false,
     WS_MAX_PAYLOAD_BYTES: 65_536,
+    SESSION_PERSISTENCE_BACKEND: "local",
+    SESSIONS_DATA_DIR: join(dirname(apiKeysFile), "sessions"),
     WS_MAX_CONNECTIONS_PER_API_KEY: 5,
     WS_MAX_CONNECTIONS_PER_IP: 20,
     WS_IDLE_TIMEOUT_MS: 60_000,
@@ -74,7 +77,7 @@ async function createFixture() {
   const apiKeysFile = join(root, "keys.json");
   const env = makeTestEnv(apiKeysFile);
   const apiKeyStore = new ApiKeyStore(apiKeysFile);
-  const piAdapter = new MockPiSessionAdapter();
+  const piAdapter = new MockPiSessionAdapter(new InMemorySessionPersistence());
   const app = await buildApp({ env, apiKeyStore, piAdapter });
 
   return {
@@ -281,7 +284,7 @@ describe("swagger docs exposure", () => {
         NODE_ENV: "production",
         CORS_ORIGINS: "https://allowed.example",
       });
-      const app = await buildApp({ env, piAdapter: new MockPiSessionAdapter() });
+      const app = await buildApp({ env, piAdapter: new MockPiSessionAdapter(new InMemorySessionPersistence()) });
       const key = await app.apiKeyStore.create("docs-prod-test");
 
       const ui = await app.inject({ method: "GET", url: "/docs", headers: { "x-api-key": key.plaintextKey } });
@@ -309,7 +312,7 @@ describe("swagger server url config", () => {
         NODE_ENV: "development",
         DOCS_SERVER_URL: "https://dev.api.example.com/base",
       });
-      const app = await buildApp({ env, piAdapter: new MockPiSessionAdapter() });
+      const app = await buildApp({ env, piAdapter: new MockPiSessionAdapter(new InMemorySessionPersistence()) });
 
       const json = await app.inject({ method: "GET", url: "/docs/json" });
       expect(json.statusCode).toBe(200);

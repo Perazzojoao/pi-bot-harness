@@ -12,6 +12,7 @@ import {
 import type { Api, Model } from "@mariozechner/pi-ai";
 import type { FastifyBaseLogger } from "fastify";
 import { resolveAppPath, type AppEnv } from "../../config/env.js";
+import type { SessionPersistence } from "../session-persistence/types.js";
 import { MockPiSessionAdapter } from "./mock-adapter.js";
 import { SdkPiSessionAdapter } from "./sdk-adapter.js";
 import type { PiSessionAdapter } from "./types.js";
@@ -247,10 +248,14 @@ function buildRuntimeSdkContext(
   };
 }
 
-export async function createPiAdapter(env: AppEnv, logger: FastifyBaseLogger): Promise<PiSessionAdapter> {
+export async function createPiAdapter(
+  env: AppEnv,
+  logger: FastifyBaseLogger,
+  persistence: SessionPersistence,
+): Promise<PiSessionAdapter> {
   if (env.PI_ADAPTER_MODE === "mock") {
     logger.warn("Using mock Pi adapter (PI_ADAPTER_MODE=mock)");
-    return new MockPiSessionAdapter();
+    return new MockPiSessionAdapter(persistence);
   }
 
   try {
@@ -274,6 +279,7 @@ export async function createPiAdapter(env: AppEnv, logger: FastifyBaseLogger): P
       cwd: env.PI_CWD,
       authStorage: runtime.authStorage,
       modelRegistry: runtime.modelRegistry,
+      persistence,
       logger,
     });
   } catch (error) {
@@ -301,6 +307,6 @@ export async function createPiAdapter(env: AppEnv, logger: FastifyBaseLogger): P
       },
       "Falling back to mock adapter in non-production because SDK preflight failed",
     );
-    return new MockPiSessionAdapter();
+    return new MockPiSessionAdapter(persistence);
   }
 }

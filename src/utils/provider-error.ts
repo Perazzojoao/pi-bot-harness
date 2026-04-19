@@ -103,7 +103,7 @@ export function normalizeProviderError(error: unknown): NormalizedProviderError 
   return {
     httpStatus: 500,
     code: "PROVIDER_ERROR",
-    message,
+    message: "Provider request failed",
     ...(Object.keys(details).length > 0 ? { details } : {}),
   };
 }

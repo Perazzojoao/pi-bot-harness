@@ -224,7 +224,7 @@ export async function websocketRoutes(app: FastifyInstance): Promise<void> {
               }
 
               if (message.toLowerCase().includes("session ended")) {
-                sendWsError(socket, { code: "SESSION_ENDED", message }, { sessionId });
+                sendWsError(socket, { code: "SESSION_ENDED", message: "Session has been ended and cannot accept new messages" }, { sessionId });
                 return;
               }
 

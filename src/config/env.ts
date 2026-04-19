@@ -32,6 +32,8 @@ const EnvSchema = z.object({
   PI_CWD: z.string().default(process.cwd()),
   ALLOW_WS_QUERY_API_KEY: booleanFromEnv.default(false),
   WS_MAX_PAYLOAD_BYTES: z.coerce.number().int().positive().default(65_536),
+  SESSION_PERSISTENCE_BACKEND: z.enum(["local"]).default("local"),
+  SESSIONS_DATA_DIR: z.string().default("./data/sessions"),
   WS_MAX_CONNECTIONS_PER_API_KEY: z.coerce.number().int().positive().default(5),
   WS_MAX_CONNECTIONS_PER_IP: z.coerce.number().int().positive().default(20),
   WS_IDLE_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),

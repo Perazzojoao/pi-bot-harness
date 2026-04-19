@@ -32,6 +32,8 @@ function makeTestEnv(apiKeysFile: string): AppEnv {
     PI_CWD: process.cwd(),
     ALLOW_WS_QUERY_API_KEY: false,
     WS_MAX_PAYLOAD_BYTES: 65_536,
+    SESSION_PERSISTENCE_BACKEND: "local",
+    SESSIONS_DATA_DIR: join(apiKeysFile, "..", "sessions"),
     WS_MAX_CONNECTIONS_PER_API_KEY: 10,
     WS_MAX_CONNECTIONS_PER_IP: 20,
     WS_IDLE_TIMEOUT_MS: 60_000,

@@ -10,6 +10,7 @@ import { buildApp } from "../src/app.js";
 import type { AppEnv } from "../src/config/env.js";
 import { ApiKeyStore } from "../src/services/api-key-store.js";
 import { SdkPiSessionAdapter } from "../src/services/pi/sdk-adapter.js";
+import { InMemorySessionPersistence } from "../src/services/session-persistence/in-memory-backend.js";
 import type { PiSessionAdapter, PiStreamEvent } from "../src/services/pi/types.js";
 import type { MessageRecord, SessionRecord } from "../src/types/api.js";
 
@@ -32,6 +33,8 @@ function makeTestEnv(apiKeysFile: string): AppEnv {
     PI_CWD: process.cwd(),
     ALLOW_WS_QUERY_API_KEY: false,
     WS_MAX_PAYLOAD_BYTES: 65_536,
+    SESSION_PERSISTENCE_BACKEND: "local",
+    SESSIONS_DATA_DIR: join(apiKeysFile, "..", "sessions"),
     WS_MAX_CONNECTIONS_PER_API_KEY: 10,
     WS_MAX_CONNECTIONS_PER_IP: 20,
     WS_IDLE_TIMEOUT_MS: 60_000,
@@ -234,11 +237,13 @@ describe("provider error handling", () => {
     const model = getModel("openai", "gpt-5.4");
     if (!model) throw new Error("Expected built-in model openai/gpt-5.4 to exist in test runtime");
 
+    const persistence = new InMemorySessionPersistence();
     const adapter = new SdkPiSessionAdapter({
       model,
       cwd: process.cwd(),
       authStorage,
       modelRegistry,
+      persistence,
     });
 
     const sessionId = "sdk-test-session";
@@ -252,16 +257,15 @@ describe("provider error handling", () => {
       dispose: () => {},
     } as unknown as AgentSession;
 
-    (adapter as unknown as { sessions: Map<string, unknown> }).sessions.set(sessionId, {
-      session: {
-        id: sessionId,
-        ownerApiKeyId: "owner",
-        status: "idle",
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      },
+    await persistence.createSession({
+      id: sessionId,
+      ownerApiKeyId: "owner",
+      status: "idle",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    (adapter as unknown as { runtimeSessions: Map<string, unknown> }).runtimeSessions.set(sessionId, {
       agent: fakeAgent,
-      messages: [],
     });
 
     const events: PiStreamEvent[] = [];

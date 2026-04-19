@@ -1,16 +1,13 @@
 import type { MessageRecord, SessionRecord } from "../../types/api.js";
 import { randomId } from "../../utils/crypto.js";
 import { nowIso } from "../../utils/time.js";
+import type { SessionPersistence } from "../session-persistence/types.js";
 import type { PiSessionAdapter } from "./types.js";
 
-interface InMemorySession {
-  session: SessionRecord;
-  messages: MessageRecord[];
-  aborted: boolean;
-}
-
 export class MockPiSessionAdapter implements PiSessionAdapter {
-  private readonly sessions = new Map<string, InMemorySession>();
+  private readonly abortedSessions = new Set<string>();
+
+  constructor(private readonly persistence: SessionPersistence) {}
 
   async createSession(input: { ownerApiKeyId: string; metadata?: Record<string, unknown> }): Promise<SessionRecord> {
     const now = nowIso();
@@ -23,37 +20,35 @@ export class MockPiSessionAdapter implements PiSessionAdapter {
       ...(input.metadata ? { metadata: input.metadata } : {}),
     };
 
-    this.sessions.set(session.id, { session, messages: [], aborted: false });
+    await this.persistence.createSession(session);
     return session;
   }
 
   async listSessions(ownerApiKeyId: string): Promise<SessionRecord[]> {
-    return Array.from(this.sessions.values())
-      .map((entry) => entry.session)
-      .filter((session) => session.ownerApiKeyId === ownerApiKeyId);
+    return this.persistence.listSessions(ownerApiKeyId);
   }
 
   async getSession(sessionId: string): Promise<SessionRecord | undefined> {
-    return this.sessions.get(sessionId)?.session;
+    return this.persistence.getSession(sessionId);
   }
 
   async listMessages(sessionId: string): Promise<MessageRecord[]> {
-    return this.sessions.get(sessionId)?.messages ?? [];
+    return this.persistence.listMessages(sessionId);
   }
 
   async sendMessage(input: { sessionId: string; role: "user" | "system"; content: string }): Promise<MessageRecord[]> {
-    const entry = this.sessions.get(input.sessionId);
-    if (!entry) throw new Error("Session not found");
-    if (entry.session.status === "ended") throw new Error("Session ended");
+    const session = await this.persistence.getSession(input.sessionId);
+    if (!session) throw new Error("Session not found");
+    if (session.status === "ended") throw new Error("Session ended");
 
     const userMessage = this.createMessage(input.sessionId, input.role, input.content);
-    entry.messages.push(userMessage);
-    this.markSession(entry, "streaming");
+    await this.persistence.appendMessages(input.sessionId, [userMessage]);
+    await this.markSessionStatus(input.sessionId, "streaming");
 
     const assistantContent = this.generateAssistantResponse(input.content);
     const assistantMessage = this.createMessage(input.sessionId, "assistant", assistantContent);
-    entry.messages.push(assistantMessage);
-    this.markSession(entry, "idle");
+    await this.persistence.appendMessages(input.sessionId, [assistantMessage]);
+    await this.markSessionStatus(input.sessionId, "idle");
 
     return [userMessage, assistantMessage];
   }
@@ -64,15 +59,15 @@ export class MockPiSessionAdapter implements PiSessionAdapter {
     content: string;
     onEvent: (event: { type: "delta" | "done" | "error" | "status"; data: string }) => void;
   }): Promise<void> {
-    const entry = this.sessions.get(input.sessionId);
-    if (!entry) throw new Error("Session not found");
-    if (entry.session.status === "ended") throw new Error("Session ended");
+    const session = await this.persistence.getSession(input.sessionId);
+    if (!session) throw new Error("Session not found");
+    if (session.status === "ended") throw new Error("Session ended");
 
     const userMessage = this.createMessage(input.sessionId, input.role, input.content);
-    entry.messages.push(userMessage);
+    await this.persistence.appendMessages(input.sessionId, [userMessage]);
 
-    this.markSession(entry, "streaming");
-    entry.aborted = false;
+    await this.markSessionStatus(input.sessionId, "streaming");
+    this.abortedSessions.delete(input.sessionId);
     input.onEvent({ type: "status", data: "streaming" });
 
     const assistantResponse = this.generateAssistantResponse(input.content);
@@ -80,8 +75,8 @@ export class MockPiSessionAdapter implements PiSessionAdapter {
     let built = "";
 
     for (const chunk of chunks) {
-      if (entry.aborted) {
-        this.markSession(entry, "aborted");
+      if (this.abortedSessions.has(input.sessionId)) {
+        await this.markSessionStatus(input.sessionId, "aborted");
         input.onEvent({ type: "error", data: "aborted" });
         return;
       }
@@ -92,25 +87,24 @@ export class MockPiSessionAdapter implements PiSessionAdapter {
     }
 
     const assistantMessage = this.createMessage(input.sessionId, "assistant", built);
-    entry.messages.push(assistantMessage);
-    this.markSession(entry, "idle");
+    await this.persistence.appendMessages(input.sessionId, [assistantMessage]);
+    await this.markSessionStatus(input.sessionId, "idle");
     input.onEvent({ type: "done", data: assistantMessage.id });
   }
 
   async abortSession(sessionId: string): Promise<SessionRecord | undefined> {
-    const entry = this.sessions.get(sessionId);
-    if (!entry) return undefined;
-    if (entry.session.status === "ended") return entry.session;
-    entry.aborted = true;
-    this.markSession(entry, "aborted");
-    return entry.session;
+    const session = await this.persistence.getSession(sessionId);
+    if (!session) return undefined;
+    if (session.status === "ended") return session;
+
+    this.abortedSessions.add(sessionId);
+    return this.markSessionStatus(sessionId, "aborted");
   }
 
   async endSession(sessionId: string): Promise<SessionRecord | undefined> {
-    const entry = this.sessions.get(sessionId);
-    if (!entry) return undefined;
-    this.markSession(entry, "ended");
-    return entry.session;
+    const session = await this.persistence.getSession(sessionId);
+    if (!session) return undefined;
+    return this.markSessionStatus(sessionId, "ended");
   }
 
   private createMessage(sessionId: string, role: MessageRecord["role"], content: string): MessageRecord {
@@ -123,9 +117,20 @@ export class MockPiSessionAdapter implements PiSessionAdapter {
     };
   }
 
-  private markSession(entry: InMemorySession, status: SessionRecord["status"]): void {
-    entry.session.status = status;
-    entry.session.updatedAt = nowIso();
+  private async markSessionStatus(
+    sessionId: string,
+    status: SessionRecord["status"],
+  ): Promise<SessionRecord> {
+    const session = await this.persistence.getSession(sessionId);
+    if (!session) throw new Error("Session not found");
+
+    const updated: SessionRecord = {
+      ...session,
+      status,
+      updatedAt: nowIso(),
+    };
+    await this.persistence.updateSession(updated);
+    return updated;
   }
 
   private generateAssistantResponse(content: string): string {
